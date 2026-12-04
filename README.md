@@ -97,6 +97,7 @@ Store machine-specific SSH hosts, users, keys, and local paths in gitignored `de
 
 ## Documentation
 
+- [Setup & Usage Guide](docs/setup-and-usage.md) - Step-by-step installation, `sudo`/`SSH` setup, 3-repo firmware + `netlab` + API configuration, manual workflows, and troubleshooting.
 - [Architecture](docs/architecture.md) - Hexagonal layers, 5-stage state machine, `STALE` invalidation, `netlab` JSON contract, and entry-point plugins.
 - [Configuration](docs/configuration.md) - 5-layer precedence, `devflow.local.yaml`, `DEVFLOW_*` environment overrides, and built-in adapter options.
 - [AI Agent Usage](docs/ai-agent-usage.md) - `--json` contract (`schema_version: 1`), semantic exit codes, `devflow schema --json`, and human approval gates.
