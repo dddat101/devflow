@@ -271,7 +271,7 @@ def _collect_evidence_rows(
             rows.append((ev.kind, ev.summary, path_str, ev.recorded_at))
 
     if evidence_summary:
-        for category in ("status", "source", "build", "triage", "deploy", "verify"):
+        for category in ("status", "source", "build", "triage", "deploy", "probe", "stats", "verify"):
             entries = evidence_summary.get(category)
             if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
                 continue

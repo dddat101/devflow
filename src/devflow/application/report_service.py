@@ -169,9 +169,11 @@ class ReportService:
         verifications, evidence_summary = self._collect_evidence(state, run_dir)
         overall_passed = (
             override is None
+            and bool(verifications)
             and all(item.passed for item in verifications)
             and state.stages[Stage.TEST].status
             not in {StageStatus.FAILED, StageStatus.STALE}
+            and not self._has_unsatisfied_forced_override(state, verifications)
         )
         summary = self._build_summary(overall_passed, verifications, override is not None)
 
@@ -308,6 +310,8 @@ class ReportService:
             "build": [],
             "triage": [],
             "deploy": [],
+            "probe": [],
+            "stats": [],
             "verify": [],
         }
 
@@ -341,6 +345,10 @@ class ReportService:
                     categories["triage"].append(entry)
                 elif name.startswith("deploy_"):
                     categories["deploy"].append(entry)
+                elif name.startswith("probe_"):
+                    categories["probe"].append(entry)
+                elif name.startswith("stats_"):
+                    categories["stats"].append(entry)
                 elif name.startswith("verify_"):
                     categories["verify"].append(entry)
                     if str(json_path) not in seen_verify_paths:
@@ -356,6 +364,40 @@ class ReportService:
             latest_by_key[key] = item
 
         return (tuple(latest_by_key.values()), categories)
+
+    def _has_unsatisfied_forced_override(
+        self,
+        state: WorkItemState,
+        verifications: tuple[VerifyResult, ...],
+    ) -> bool:
+        required_approval = frozenset(self._config.workflow.required_stages())
+        dev_record = state.stages.get(Stage.DEVELOP)
+        latest_build_ok = False
+        if dev_record is not None:
+            for ev in reversed(dev_record.evidences):
+                if ev.kind == "build":
+                    latest_build_ok = (
+                        dict(ev.metadata).get("succeeded", "").lower() == "true"
+                    )
+                    break
+
+        verify_ok = (
+            bool(verifications)
+            and all(item.passed for item in verifications)
+            and state.stages[Stage.TEST].status
+            not in {StageStatus.FAILED, StageStatus.STALE}
+        )
+
+        for ov in state.overrides:
+            if ov.stage in required_approval:
+                rec = state.stages.get(ov.stage)
+                if rec is None or rec.status != StageStatus.APPROVED:
+                    return True
+            elif ov.stage == Stage.DEVELOP and not latest_build_ok:
+                return True
+            elif ov.stage == Stage.TEST and not verify_ok:
+                return True
+        return False
 
     @staticmethod
     def _build_summary(

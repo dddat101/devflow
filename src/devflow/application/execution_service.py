@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -18,22 +18,37 @@ from devflow.application._common import (
     utc_now_iso,
 )
 from devflow.config.models import AdapterSectionConfig, DevflowConfig
-from devflow.domain.exceptions import ConfigError, ConnectivityError, DevflowError, PrivilegeError
+from devflow.domain.exceptions import (
+    ConfigError,
+    ConnectivityError,
+    DevflowError,
+    ExecutionError,
+    PrivilegeError,
+)
 from devflow.domain.models import (
     BuildResult,
     DeployResult,
     EvidenceRef,
     SourceStatus,
+    StageRecord,
     TriageFinding,
     VerifyResult,
     WorkItemState,
 )
-from devflow.domain.stages import Stage, StagePolicy
+from devflow.domain.stages import Stage, StagePolicy, StageStatus
 from devflow.ports.presenter import ConsolePresenter
 from devflow.ports.runner import CommandRunner
 from devflow.ports.store import StateStore
 
 _VALID_VERIFY_MODES: frozenset[str] = frozenset({"scenario", "probe", "stats", "default"})
+_DIAGNOSTIC_VERIFY_MODES: frozenset[str] = frozenset({"probe", "stats"})
+_INVALIDATABLE_STATUSES: frozenset[StageStatus] = frozenset(
+    {
+        StageStatus.AWAITING_APPROVAL,
+        StageStatus.APPROVED,
+        StageStatus.PASSED,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -236,7 +251,7 @@ class ExecutionService:
                     probe=True,
                     optional_kwargs={"netns": netns, "host_net": host_net},
                 )
-            except DevflowError as exc:
+            except (ConnectivityError, ExecutionError, PrivilegeError) as exc:
                 probe_error = str(exc)
                 self._presenter.warn(f"DUT probe unavailable: {probe_error}")
 
@@ -395,15 +410,10 @@ class ExecutionService:
                 succeeded=True,
                 summary="Deploy adapter disabled in configuration (skipped)",
             )
-            evidence_path = (
-                self._persist_deploy_evidence(resolved_run_id, deploy_result)
-                if (resolved_run_id is not None and not dry_run)
-                else None
-            )
             return DeployOutcome(
                 result=deploy_result,
                 run_id=resolved_run_id,
-                evidence_path=evidence_path,
+                evidence_path=None,
                 dry_run=dry_run,
             )
 
@@ -868,9 +878,10 @@ class ExecutionService:
         for ev in reversed(dev_record.evidences):
             if ev.kind == "build":
                 meta = dict(ev.metadata)
+                if meta.get("succeeded", "").lower() != "true":
+                    return None
                 artifact = meta.get("artifact")
-                if artifact:
-                    return artifact
+                return artifact if artifact else None
         return None
 
     def _persist_build_evidence(
@@ -971,26 +982,52 @@ class ExecutionService:
         }
         ev_path = str(self._store.write_evidence_json(run_id, f"deploy_{stamp}", payload))
 
-        state = self._store.load_state(run_id)
-        state = StagePolicy.record_execution_evidence(
-            state,
-            Stage.TEST,
-            evidence=EvidenceRef(
-                kind="deploy",
-                summary=deploy_result.summary or f"deploy {deploy_result.target}",
-                path=ev_path,
-                recorded_at=ts_iso,
-                metadata=(
-                    ("host", deploy_result.host),
-                    ("succeeded", str(deploy_result.succeeded)),
-                    ("target", deploy_result.target),
-                ),
+        ev_ref = EvidenceRef(
+            kind="deploy",
+            summary=deploy_result.summary or f"deploy {deploy_result.target}",
+            path=ev_path,
+            recorded_at=ts_iso,
+            metadata=(
+                ("host", deploy_result.host),
+                ("succeeded", str(deploy_result.succeeded)),
+                ("target", deploy_result.target),
             ),
-            passed=deploy_result.succeeded,
-            invalidate_downstream=True,
-            note=deploy_result.summary,
-            now_iso=ts_iso,
         )
+        state = self._store.load_state(run_id)
+        if not deploy_result.succeeded:
+            state = StagePolicy.record_execution_evidence(
+                state,
+                Stage.TEST,
+                evidence=ev_ref,
+                passed=False,
+                invalidate_downstream=True,
+                note=deploy_result.summary,
+                now_iso=ts_iso,
+            )
+        else:
+            test_record = state.stages.get(Stage.TEST, StageRecord(stage=Stage.TEST))
+            if test_record.status in _INVALIDATABLE_STATUSES:
+                next_test_status = StageStatus.STALE
+            elif test_record.status == StageStatus.PENDING:
+                next_test_status = StageStatus.IN_PROGRESS
+            else:
+                next_test_status = test_record.status
+            next_test = replace(
+                test_record,
+                status=next_test_status,
+                note=deploy_result.summary or test_record.note,
+                updated_at=ts_iso,
+                evidences=(*test_record.evidences, ev_ref),
+            )
+            next_stages = {**state.stages, Stage.TEST: next_test}
+            report_record = next_stages.get(Stage.REPORT)
+            if report_record is not None and report_record.status in _INVALIDATABLE_STATUSES:
+                next_stages[Stage.REPORT] = replace(
+                    report_record,
+                    status=StageStatus.STALE,
+                    updated_at=ts_iso,
+                )
+            state = replace(state, stages=next_stages, updated_at=ts_iso)
         self._store.save_state(state)
         return ev_path
 
@@ -1005,12 +1042,14 @@ class ExecutionService:
         ts_iso = utc_now_iso()
         state = self._store.load_state(run_id)
         written_paths: list[str] = []
+        is_diagnostic = mode in _DIAGNOSTIC_VERIFY_MODES
+        ev_kind = mode if is_diagnostic else "verify"
 
         for idx, (suite_name, result, stamp, suite_ev_dir) in enumerate(recorded_items):
             suite_slug = safe_segment(suite_name, fallback="suite")
             payload: dict[str, Any] = {
                 **result.to_dict(),
-                "kind": "verify",
+                "kind": ev_kind,
                 "suite": result.suite or suite_name,
                 "mode": mode,
                 "recorded_at": ts_iso,
@@ -1022,7 +1061,7 @@ class ExecutionService:
             }
             ev_path = str(
                 self._store.write_evidence_json(
-                    run_id, f"verify_{suite_slug}_{stamp}", payload
+                    run_id, f"{ev_kind}_{suite_slug}_{stamp}", payload
                 )
             )
             written_paths.append(ev_path)
@@ -1035,21 +1074,35 @@ class ExecutionService:
                 ("suite", result.suite or suite_name),
                 ("total", str(result.total)),
             )
-            state = StagePolicy.record_execution_evidence(
-                state,
-                Stage.TEST,
-                evidence=EvidenceRef(
-                    kind="verify",
-                    summary=result.summary or f"suite={result.suite or suite_name}",
-                    path=ev_path,
-                    recorded_at=ts_iso,
-                    metadata=meta,
-                ),
-                passed=overall_passed,
-                invalidate_downstream=(idx == 0),
-                note=result.summary,
-                now_iso=ts_iso,
+            ev_ref = EvidenceRef(
+                kind=ev_kind,
+                summary=result.summary or f"suite={result.suite or suite_name}",
+                path=ev_path,
+                recorded_at=ts_iso,
+                metadata=meta,
             )
+            if is_diagnostic:
+                test_record = state.stages.get(Stage.TEST, StageRecord(stage=Stage.TEST))
+                next_test = replace(
+                    test_record,
+                    updated_at=ts_iso,
+                    evidences=(*test_record.evidences, ev_ref),
+                )
+                state = replace(
+                    state,
+                    stages={**state.stages, Stage.TEST: next_test},
+                    updated_at=ts_iso,
+                )
+            else:
+                state = StagePolicy.record_execution_evidence(
+                    state,
+                    Stage.TEST,
+                    evidence=ev_ref,
+                    passed=overall_passed,
+                    invalidate_downstream=(idx == 0),
+                    note=result.summary,
+                    now_iso=ts_iso,
+                )
 
         self._store.save_state(state)
         return tuple(written_paths)

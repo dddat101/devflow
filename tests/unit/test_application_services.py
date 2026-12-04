@@ -327,7 +327,11 @@ def test_new_build_after_passed_test_marks_test_and_report_stale(tmp_path: Path)
     assert store.load_state("WI-STALE").stages[Stage.REPORT].status == StageStatus.PASSED
 
     exec_deploy_svc.deploy(image=str(tmp_path / "build" / "default" / "app.bin"))
-    assert store.load_state("WI-STALE").stages[Stage.REPORT].status == StageStatus.STALE
+    after_deploy = store.load_state("WI-STALE")
+    assert after_deploy.stages[Stage.TEST].status == StageStatus.STALE
+    assert after_deploy.stages[Stage.REPORT].status == StageStatus.STALE
+    with pytest.raises(GateBlockedError):
+        report_deploy_svc.generate()
 
 
 def test_report_generate_with_force_records_override_and_renders_markdown_and_json(
@@ -930,6 +934,356 @@ def test_build_with_triage_captures_findings_and_raw_output_even_on_failure(
     assert reloaded.stages[Stage.DEVELOP].status == StageStatus.FAILED
     triage_files = sorted(store.evidence_dir("WI-TRIAGE").glob("triage_*.json"))
     assert len(triage_files) == 2
+
+
+def test_deploy_disabled_skips_state_and_enabled_deploy_invalidates_test_to_stale(
+    tmp_path: Path,
+) -> None:
+    store = FileStateStore(tmp_path / ".devflow")
+    registry = create_default_registry()
+    presenter, _, _ = _make_presenter()
+
+    # 1. Disabled deploy does NOT mutate TEST/REPORT or write deploy evidence.
+    disabled_cfg = _make_basic_config(tmp_path, deploy_enabled=False, deploy_adapter="noop")
+    wf = WorkflowService(disabled_cfg, store, presenter=presenter)
+    wf.create_run("Disabled deploy guard", run_id="WI-DEP-OFF")
+    wf.submit_stage(Stage.ANALYZE)
+    wf.approve_stage(Stage.ANALYZE, reviewer="lead")
+    wf.submit_stage(Stage.PLAN)
+    wf.approve_stage(Stage.PLAN, reviewer="lead")
+
+    runner = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=(), returncode=0, stdout="built\n"),
+            CommandResult(argv=(), returncode=0, stdout="verified\n"),
+        ]
+    )
+    exec_disabled = ExecutionService(
+        disabled_cfg, store, registry, runner=runner, presenter=presenter
+    )
+    rep_disabled = ReportService(disabled_cfg, store, registry, presenter=presenter)
+    exec_disabled.build()
+    exec_disabled.verify()
+    rep_disabled.generate()
+
+    skipped = exec_disabled.deploy()
+    assert skipped.succeeded is True
+    assert skipped.evidence_path is None
+    assert not list(store.evidence_dir("WI-DEP-OFF").glob("deploy_*.json"))
+    after_skip = store.load_state("WI-DEP-OFF")
+    assert after_skip.stages[Stage.TEST].status == StageStatus.PASSED
+    assert after_skip.stages[Stage.REPORT].status == StageStatus.PASSED
+
+    # 2. Enabled deploy on fresh run sets TEST=IN_PROGRESS (never PASSED) and blocks report.
+    enabled_cfg = _make_basic_config(tmp_path, deploy_enabled=True, deploy_adapter="command")
+    wf2 = WorkflowService(enabled_cfg, store, presenter=presenter)
+    wf2.create_run("Enabled deploy transitions", run_id="WI-DEP-ON")
+    wf2.submit_stage(Stage.ANALYZE)
+    wf2.approve_stage(Stage.ANALYZE, reviewer="lead")
+    wf2.submit_stage(Stage.PLAN)
+    wf2.approve_stage(Stage.PLAN, reviewer="lead")
+
+    runner2 = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=(), returncode=0, stdout="built\n"),
+            CommandResult(argv=(), returncode=0, stdout="deployed-1\n"),
+            CommandResult(argv=(), returncode=0, stdout="verified\n"),
+            CommandResult(argv=(), returncode=0, stdout="deployed-2\n"),
+        ]
+    )
+    exec_enabled = ExecutionService(
+        enabled_cfg, store, registry, runner=runner2, presenter=presenter
+    )
+    rep_enabled = ReportService(enabled_cfg, store, registry, presenter=presenter)
+
+    exec_enabled.build()
+    exec_enabled.deploy(image=str(tmp_path / "build" / "default" / "app.bin"))
+    mid_state = store.load_state("WI-DEP-ON")
+    assert mid_state.stages[Stage.TEST].status == StageStatus.IN_PROGRESS
+    with pytest.raises(GateBlockedError):
+        rep_enabled.generate()
+
+    # After verify passes and report is generated, a new deploy marks BOTH TEST & REPORT STALE.
+    exec_enabled.verify()
+    assert rep_enabled.generate().overall_passed is True
+    exec_enabled.deploy(image=str(tmp_path / "build" / "default" / "app.bin"))
+    re_deployed = store.load_state("WI-DEP-ON")
+    assert re_deployed.stages[Stage.TEST].status == StageStatus.STALE
+    assert re_deployed.stages[Stage.REPORT].status == StageStatus.STALE
+    with pytest.raises(GateBlockedError):
+        rep_enabled.generate()
+
+
+def test_report_overall_passed_requires_verifications_and_no_unsatisfied_forced_overrides(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_basic_config(tmp_path, deploy_enabled=False, deploy_adapter="noop")
+    store = FileStateStore(tmp_path / ".devflow")
+    registry = create_default_registry()
+    presenter, _, _ = _make_presenter()
+    wf = WorkflowService(cfg, store, presenter=presenter)
+    rep_svc = ReportService(cfg, store, registry, presenter=presenter)
+
+    # Case A: Empty verifications (TEST forced without verify) -> overall_passed MUST be False.
+    wf.create_run("Empty verifications guard", run_id="WI-NO-VER")
+    wf.submit_stage(Stage.ANALYZE)
+    wf.approve_stage(Stage.ANALYZE, reviewer="lead")
+    wf.submit_stage(Stage.PLAN)
+    wf.approve_stage(Stage.PLAN, reviewer="lead")
+    wf.submit_stage(Stage.DEVELOP, force=True, reason="manual dev")
+    wf.submit_stage(Stage.TEST, force=True, reason="manual qa")
+    rep_empty = rep_svc.generate()
+    assert rep_empty.verifications == ()
+    assert rep_empty.overall_passed is False
+
+    # Case B: Forced ANALYZE approval bypass -> overall_passed False until approved.
+    wf.create_run("Forced analyze guard", run_id="WI-FORCE-AN")
+    wf.submit_stage(Stage.ANALYZE, force=True, reason="skip initial signoff")
+    wf.submit_stage(Stage.PLAN)
+    wf.approve_stage(Stage.PLAN, reviewer="lead")
+    runner = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=(), returncode=0, stdout="built\n"),
+            CommandResult(argv=(), returncode=0, stdout="verified\n"),
+        ]
+    )
+    exec_svc = ExecutionService(cfg, store, registry, runner=runner, presenter=presenter)
+    exec_svc.build()
+    exec_svc.verify()
+    rep_unapproved = rep_svc.generate()
+    assert rep_unapproved.overall_passed is False
+
+    # Approving ANALYZE satisfies the forced approval override -> overall_passed True.
+    wf.approve_stage(Stage.ANALYZE, reviewer="architect")
+    rep_approved = rep_svc.generate()
+    assert rep_approved.overall_passed is True
+
+    # Case C: Forced DEVELOP without passing build evidence -> overall_passed False.
+    wf.create_run("Forced develop guard", run_id="WI-FORCE-DEV")
+    wf.submit_stage(Stage.ANALYZE)
+    wf.approve_stage(Stage.ANALYZE, reviewer="lead")
+    wf.submit_stage(Stage.PLAN)
+    wf.approve_stage(Stage.PLAN, reviewer="lead")
+    wf.submit_stage(Stage.DEVELOP, force=True, reason="skip build")
+    runner_c = FakeCommandRunner(
+        responses=[CommandResult(argv=(), returncode=0, stdout="verified\n")]
+    )
+    ExecutionService(cfg, store, registry, runner=runner_c, presenter=presenter).verify()
+    rep_forced_dev = rep_svc.generate()
+    assert rep_forced_dev.overall_passed is False
+
+
+def test_deploy_does_not_fall_back_to_stale_artifact_after_failed_build(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_basic_config(
+        tmp_path,
+        deploy_enabled=True,
+        deploy_adapter="netlab_dut",
+        deploy_options={"netlab_profile": "physical", "use_sudo": "never"},
+    )
+    store = FileStateStore(tmp_path / ".devflow")
+    registry = create_default_registry()
+    presenter, _, _ = _make_presenter()
+    WorkflowService(cfg, store, presenter=presenter).create_run(
+        "Failed build artifact guard", run_id="WI-BAD-ART"
+    )
+
+    runner = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=(), returncode=0, stdout="build-1 ok\n"),
+            CommandResult(argv=(), returncode=2, stderr="compile error"),
+        ]
+    )
+    exec_svc = ExecutionService(cfg, store, registry, runner=runner, presenter=presenter)
+    assert exec_svc.build().succeeded is True
+    with pytest.raises(ExecutionError):
+        exec_svc.build()
+
+    # Latest build failed -> deploy() without explicit image must NOT flash build-1's artifact.
+    with pytest.raises(ConfigError, match="Firmware image path is required"):
+        exec_svc.deploy()
+
+
+def test_verify_probe_and_stats_preserve_test_stage_and_scenario_verifications(
+    tmp_path: Path,
+) -> None:
+    scenarios = tmp_path / "scenarios"
+    scenarios.mkdir()
+    fw_art = tmp_path / "build" / "default" / "app.bin"
+    fw_art.parent.mkdir(parents=True, exist_ok=True)
+    fw_art.write_bytes(b"APP")
+
+    cfg = DevflowConfig(
+        project_root=tmp_path.resolve(),
+        project=ProjectConfig(name="diag-guard", profile="default"),
+        workflow=WorkflowConfig(state_dir=".devflow", require_approval=("analyze", "plan")),
+        source=AdapterSectionConfig(adapter="git", enabled=False),
+        build=AdapterSectionConfig(
+            adapter="command",
+            enabled=True,
+            options={
+                "build_cmd_template": "make {profile}",
+                "artifact_template": "build/{profile}/app.bin",
+            },
+        ),
+        deploy=AdapterSectionConfig(adapter="noop", enabled=False),
+        verify=VerifyConfig(
+            adapter="netlab",
+            enabled=True,
+            options={
+                "netlab_profile": "physical",
+                "scenario_root": "scenarios",
+                "use_sudo": "never",
+            },
+        ),
+        report=AdapterSectionConfig(
+            adapter="standard",
+            enabled=True,
+            options={"formats": ["markdown", "json"]},
+        ),
+    )
+
+    store = FileStateStore(tmp_path / ".devflow")
+    registry = create_default_registry()
+    presenter, _, _ = _make_presenter()
+    wf = WorkflowService(cfg, store, presenter=presenter)
+    wf.create_run("Diagnostic probe vs scenario", run_id="WI-DIAG")
+    wf.submit_stage(Stage.ANALYZE)
+    wf.approve_stage(Stage.ANALYZE, reviewer="lead")
+    wf.submit_stage(Stage.PLAN)
+    wf.approve_stage(Stage.PLAN, reviewer="lead")
+
+    probe_ok = json.dumps(
+        {
+            "schema_version": 1,
+            "ok": True,
+            "probe": {"reachable": True, "hostname": "dut", "os_name": "Linux"},
+            "boot_state": {"active_bank": "bank_a", "sequence": "10"},
+        }
+    )
+    probe_fail = json.dumps(
+        {
+            "schema_version": 1,
+            "ok": True,
+            "probe": {"reachable": False, "hostname": "dut", "os_name": "Linux"},
+            "boot_state": {"active_bank": "bank_a", "sequence": "10"},
+        }
+    )
+    stats_ok = json.dumps(
+        {
+            "schema_version": 1,
+            "ok": True,
+            "telemetry": {"uptime": "10.0 2.0"},
+            "boot_state": {"active_bank": "bank_a", "sequence": "10"},
+        }
+    )
+
+    def _handler(argv: tuple[str, ...]) -> CommandResult:
+        if "--artifact-dir" in argv:
+            art_dir = Path(argv[argv.index("--artifact-dir") + 1])
+            _write_scorecard(
+                art_dir / "sc.json",
+                test_id="TC-DIAG-01",
+                verdict="PASS",
+                summary="Scenario passed",
+            )
+            return CommandResult(argv=argv, returncode=0, stdout="1 passed\n")
+        if "probe" in argv:
+            return CommandResult(argv=argv, returncode=0, stdout=probe_ok)
+        if "status" in argv:
+            return CommandResult(argv=argv, returncode=0, stdout=stats_ok)
+        return CommandResult(argv=argv, returncode=0, stdout="ok\n")
+
+    exec_svc = ExecutionService(
+        cfg, store, registry, runner=FakeCommandRunner(handler=_handler), presenter=presenter
+    )
+    rep_svc = ReportService(cfg, store, registry, presenter=presenter)
+
+    # 1. Probe and stats on fresh run must NOT mark Stage.TEST as PASSED.
+    probe_out = exec_svc.verify(mode="probe")
+    stats_out = exec_svc.verify(mode="stats")
+    assert probe_out.passed is True
+    assert stats_out.passed is True
+    assert any("probe_" in p for p in probe_out.evidence_paths)
+    assert any("stats_" in p for p in stats_out.evidence_paths)
+    assert store.load_state("WI-DIAG").stages[Stage.TEST].status == StageStatus.PENDING
+    with pytest.raises(GateBlockedError):
+        rep_svc.generate()
+
+    # 2. Build + scenario verify -> TEST passes; subsequent failed probe must NOT clobber report.
+    exec_svc.build()
+    scen_out = exec_svc.verify(mode="scenario")
+    assert scen_out.passed is True
+    assert store.load_state("WI-DIAG").stages[Stage.TEST].status == StageStatus.PASSED
+
+    fail_probe_exec = ExecutionService(
+        cfg,
+        store,
+        registry,
+        runner=FakeCommandRunner(
+            responses=[CommandResult(argv=(), returncode=0, stdout=probe_fail)]
+        ),
+        presenter=presenter,
+    )
+    failed_probe = fail_probe_exec.verify(mode="probe")
+    assert failed_probe.passed is False
+    assert store.load_state("WI-DIAG").stages[Stage.TEST].status == StageStatus.PASSED
+
+    report = rep_svc.generate()
+    assert report.overall_passed is True
+    assert len(report.verifications) == 1
+    assert report.verifications[0].suite == "default"
+    assert report.verifications[0].passed is True
+    md_text = Path(report.markdown_path or "").read_text(encoding="utf-8")
+    assert "evidence/probe_" in md_text
+    assert "evidence/stats_" in md_text
+
+
+def test_status_propagates_config_error_while_warning_on_dut_connectivity_error(
+    tmp_path: Path,
+) -> None:
+    cfg = DevflowConfig(
+        project_root=tmp_path.resolve(),
+        source=AdapterSectionConfig(adapter="git", enabled=False),
+        verify=VerifyConfig(
+            adapter="netlab",
+            enabled=True,
+            options={"netlab_profile": "physical", "use_sudo": "never"},
+        ),
+    )
+    store = FileStateStore(tmp_path / ".devflow")
+    registry = create_default_registry()
+    presenter, _, err_stream = _make_presenter()
+
+    conn_fail_runner = FakeCommandRunner(
+        responses=[
+            CommandResult(
+                argv=(),
+                returncode=4,
+                stdout=json.dumps(
+                    {
+                        "schema_version": 1,
+                        "ok": False,
+                        "error": {"kind": "connectivity", "message": "DUT unreachable"},
+                    }
+                ),
+            )
+        ]
+    )
+    exec_svc = ExecutionService(
+        cfg, store, registry, runner=conn_fail_runner, presenter=presenter
+    )
+
+    # Conflicting netns + host_net=True raises ConfigError and MUST NOT be swallowed.
+    with pytest.raises(ConfigError, match="Cannot specify both"):
+        exec_svc.status(netns="ns-pc", host_net=True)
+
+    # ConnectivityError during probe warns and populates probe_error without crashing status.
+    st = exec_svc.status(netns="ns-pc")
+    assert st.dut_probe is None
+    assert "DUT unreachable" in st.probe_error
+    assert "DUT probe unavailable" in err_stream.getvalue()
 
 
 def test_application_layering_and_ascii_purity() -> None:
