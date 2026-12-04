@@ -250,6 +250,76 @@ devflow pipeline --dry-run
 devflow verify --all-suites --dry-run
 ```
 
+### Scenario C: Workspace-Hub Multi-Repository Setup (Firmware + Frontend + `netlab` + API Validator)
+
+When a single feature spans multiple sibling repositories (for example, firmware backend + web frontend + network-lab scenarios + REST API validator), place `devflow.yaml` and `devflow.local.yaml` in the parent workspace directory (outside every child git repository) so child repos stay clean and a single work-item run aggregates evidence across all repositories:
+
+```text
+workspace/
++-- devflow.yaml        # Workspace hub configuration (portable)
++-- devflow.local.yaml  # Machine-specific SSH hosts, profiles, and binary paths
++-- .devflow/           # Shared 5-stage run state, evidence, and acceptance reports
++-- firmware-repo/      # Firmware source tree (git) & build output mount
++-- frontend/           # Web UI project (Node/Vite/TypeScript)
++-- netlab/             # Network lab & DUT operations (`netlab dut`)
++-- api-validator/      # External pytest REST API validator (.venv)
+\-- devflow/            # Standalone devflow CLI package
+```
+
+Add a `frontend` verification suite alongside `netlab` and `api` under `verify.suites` in `workspace/devflow.yaml`:
+
+```yaml
+verify:
+  default_suite: "netlab"
+  suites:
+    netlab:
+      adapter: "netlab"
+      enabled: true
+      options:
+        netlab_bin: "/home/builder/.local/bin/netlab"
+        pytest_bin: "/home/builder/.local/bin/pytest"
+        netlab_profile: "physical"
+        netlab_work_dir: "/path/to/workspace/netlab"
+        scenario_root: "/path/to/workspace/netlab/tests/scenarios"
+        default_netns: "ns-pc"
+        use_sudo: "auto"
+    api:
+      adapter: "pytest"
+      enabled: true
+      options:
+        cwd: "/path/to/workspace/api-validator"
+        pytest_bin: "/path/to/workspace/api-validator/.venv/bin/pytest"
+        test_root: "tests/api"
+        default_args: ["-m", "api", "--profile", "dut.local"]
+        netns_arg: "--netns"
+        host_net_arg: "--no-netns"
+        default_netns: "ns-pc"
+        use_sudo: "never"
+        junit_xml: true
+        artifact_args:
+          - "--html"
+          - "{evidence_dir}/api_report.html"
+          - "--self-contained-html"
+          - "--pcap-dir"
+          - "{evidence_dir}/pcap"
+    frontend:
+      adapter: "command"
+      enabled: true
+      options:
+        cwd: "/path/to/workspace/frontend"
+        cmd_template: "npm run typecheck && npm run lint && npm run build:base"
+        probe_cmd: "node -v && npm -v"
+```
+
+Run from anywhere using `--project-root /path/to/workspace` (or `cd /path/to/workspace`):
+
+```bash
+devflow --project-root /path/to/workspace status --dry-run
+devflow --project-root /path/to/workspace verify --suite frontend
+devflow --project-root /path/to/workspace verify --suite api --scenario tests/api/service/
+devflow --project-root /path/to/workspace verify --all-suites
+```
+
 ---
 
 ## 4. Daily Developer Usage (Manual Mode)
