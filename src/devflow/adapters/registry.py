@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import importlib.metadata
 import inspect
-from collections.abc import Callable, Mapping
+import math
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from devflow.domain.exceptions import ConfigError
@@ -57,6 +58,61 @@ def require_port(value: Any, *, field: str) -> int:
     if value <= 0 or value > 65535:
         raise ConfigError(f"Invalid port for '{field}': {value!r} (expected 1..65535)")
     return value
+
+
+def require_bool(value: Any, *, field: str) -> bool:
+    """Validate a strict boolean option value."""
+    if not isinstance(value, bool):
+        raise ConfigError(f"Expected boolean for '{field}', got {type(value).__name__}")
+    return value
+
+
+def require_positive_float(value: Any, *, field: str) -> float:
+    """Validate a finite positive numeric option (excluding ``bool``)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"Expected number for '{field}', got {type(value).__name__}")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise ConfigError(f"'{field}' must be a finite number > 0, got {value!r}")
+    return numeric
+
+
+def require_choice(
+    value: Any,
+    allowed: frozenset[str],
+    *,
+    field: str,
+) -> str:
+    """Validate a string option belonging to a fixed set of choices."""
+    choice = require_str(value, field=field, allow_empty=False)
+    if choice not in allowed:
+        raise ConfigError(
+            f"Invalid value {choice!r} for '{field}'; expected one of {sorted(allowed)}."
+        )
+    return choice
+
+
+def require_str_tuple(
+    value: Any,
+    *,
+    field: str,
+    allow_empty_item: bool = True,
+) -> tuple[str, ...]:
+    """Validate a sequence of strings option into a tuple."""
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise ConfigError(f"Expected list of strings for '{field}', got {type(value).__name__}")
+    items: list[str] = []
+    for idx, item in enumerate(value):
+        if not isinstance(item, str):
+            raise ConfigError(
+                f"Expected string at '{field}[{idx}]', got {type(item).__name__}"
+            )
+        if not allow_empty_item and not item.strip():
+            raise ConfigError(f"'{field}[{idx}]' must be a non-empty string")
+        items.append(item)
+    return tuple(items)
 
 
 def _normalize_key(value: str, *, label: str) -> str:
@@ -180,12 +236,24 @@ def create_default_registry() -> AdapterRegistry:
     """Create an ``AdapterRegistry`` pre-populated with built-in adapters."""
     from devflow.adapters.build_command import CommandBuildAdapter
     from devflow.adapters.build_remote_ssh import RemoteSshBuildAdapter
+    from devflow.adapters.deploy_command import CommandDeployAdapter
+    from devflow.adapters.deploy_netlab_dut import NetlabDutDeployAdapter
+    from devflow.adapters.deploy_noop import NoopDeployAdapter
     from devflow.adapters.source_git import GitSourceAdapter
+    from devflow.adapters.verify_command import CommandVerifyAdapter
+    from devflow.adapters.verify_netlab import NetlabVerifyAdapter
+    from devflow.adapters.verify_pytest import PytestVerifyAdapter
 
     registry = AdapterRegistry()
     registry.register("source", "git", GitSourceAdapter)
     registry.register("build", "command", CommandBuildAdapter)
     registry.register("build", "remote_ssh", RemoteSshBuildAdapter)
+    registry.register("deploy", "noop", NoopDeployAdapter)
+    registry.register("deploy", "command", CommandDeployAdapter)
+    registry.register("deploy", "netlab_dut", NetlabDutDeployAdapter)
+    registry.register("verify", "command", CommandVerifyAdapter)
+    registry.register("verify", "pytest", PytestVerifyAdapter)
+    registry.register("verify", "netlab", NetlabVerifyAdapter)
     return registry
 
 
@@ -194,6 +262,10 @@ __all__ = [
     "create_default_registry",
     "ensure_options_mapping",
     "reject_unknown_keys",
+    "require_bool",
+    "require_choice",
     "require_port",
+    "require_positive_float",
     "require_str",
+    "require_str_tuple",
 ]

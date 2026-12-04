@@ -33,7 +33,6 @@ _ALLOWED_COMMAND_BUILD_OPTIONS: frozenset[str] = frozenset(
     }
 )
 
-_COMMAND_PLACEHOLDERS: frozenset[str] = frozenset({"profile", "env_flag", "extra_args"})
 _PATH_PLACEHOLDERS: frozenset[str] = frozenset({"profile"})
 _PLACEHOLDER_RE = re.compile(r"(?P<pre> ?)\{(?P<key>[a-zA-Z0-9_]+)\}")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -146,23 +145,48 @@ def resolve_env_flag(env_name: str | None, env_map: Mapping[str, str]) -> str:
     return env_map[env_name].strip()
 
 
-def format_extra_args(extra_args: Sequence[str] | str | None) -> str:
-    """Normalize and shell-quote user-supplied ``extra_args`` safely."""
+def coerce_extra_args_tokens(
+    extra_args: Sequence[str] | str | None,
+) -> tuple[str, ...]:
+    """Normalize ``extra_args`` from string or sequence into a tuple of CLI tokens."""
     if extra_args is None:
-        return ""
+        return ()
     if isinstance(extra_args, str):
         stripped = extra_args.strip()
         if not stripped:
-            return ""
+            return ()
         try:
-            tokens = shlex.split(stripped)
+            return tuple(shlex.split(stripped))
         except ValueError as exc:
             raise ConfigError(f"Invalid quoting in extra_args: {exc}") from exc
-        return shlex.join(tokens)
     if isinstance(extra_args, Sequence):
-        tokens = [str(arg) for arg in extra_args if str(arg) != ""]
-        return shlex.join(tokens) if tokens else ""
+        return tuple(str(arg) for arg in extra_args if str(arg) != "")
     raise ConfigError(f"Expected sequence or string for extra_args, got {type(extra_args).__name__}")
+
+
+def format_extra_args(extra_args: Sequence[str] | str | None) -> str:
+    """Normalize and shell-quote user-supplied ``extra_args`` safely."""
+    tokens = coerce_extra_args_tokens(extra_args)
+    return shlex.join(tokens) if tokens else ""
+
+
+def render_placeholders(
+    template: str,
+    replacements: Mapping[str, str],
+) -> str:
+    """Substitute ``{key}`` placeholders in one pass, collapsing empty optional spaces."""
+
+    def _replace(match: re.Match[str]) -> str:
+        key = match.group("key")
+        pre = match.group("pre")
+        if key not in replacements:
+            raise ConfigError(f"Unknown template placeholder '{{{key}}}' in '{template}'.")
+        val = replacements[key]
+        if not val:
+            return ""
+        return f"{pre}{val}"
+
+    return _PLACEHOLDER_RE.sub(_replace, template).strip()
 
 
 def render_command_template(
@@ -178,18 +202,22 @@ def render_command_template(
         "env_flag": env_flag.strip(),
         "extra_args": format_extra_args(extra_args),
     }
+    return render_placeholders(template, replacements)
 
-    def _replace(match: re.Match[str]) -> str:
-        key = match.group("key")
-        pre = match.group("pre")
-        if key not in _COMMAND_PLACEHOLDERS:
-            raise ConfigError(f"Unknown template placeholder '{{{key}}}' in '{template}'.")
-        val = replacements[key]
-        if not val:
-            return ""
-        return f"{pre}{val}"
 
-    return _PLACEHOLDER_RE.sub(_replace, template).strip()
+def split_rendered_command(
+    rendered: str,
+    *,
+    label: str = "command",
+) -> tuple[str, ...]:
+    """Split a rendered command string with ``shlex.split`` and ensure non-empty argv."""
+    try:
+        argv = tuple(shlex.split(rendered))
+    except ValueError as exc:
+        raise ConfigError(f"Invalid {label} syntax '{rendered}': {exc}") from exc
+    if not argv:
+        raise ConfigError(f"Rendered {label} must not be empty.")
+    return argv
 
 
 def render_path_template(template: str, *, profile: str) -> str:
@@ -600,14 +628,17 @@ __all__ = [
     "CommandBuildAdapter",
     "CommandBuildOptions",
     "TriageReport",
+    "coerce_extra_args_tokens",
     "format_extra_args",
     "parse_triage_output",
     "render_command_template",
     "render_path_template",
+    "render_placeholders",
     "resolve_build_profile",
     "resolve_env_flag",
     "resolve_project_path",
     "select_build_runner",
+    "split_rendered_command",
     "validate_env_map",
     "validate_triage_patterns",
     "verify_local_artifact",
