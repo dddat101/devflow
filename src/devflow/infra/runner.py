@@ -293,7 +293,7 @@ class SudoRunner:
         try:
             result = self.inner.run(
                 wrapped_argv,
-                check=False,
+                check=check,
                 timeout_s=timeout_s,
                 env=env,
                 cwd=cwd,

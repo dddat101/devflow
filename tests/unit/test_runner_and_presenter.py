@@ -32,7 +32,9 @@ from devflow.presentation import (
     create_presenter,
 )
 
-_BOX_DRAWING_CHARS = set("┌─┐│└┘├┤┬┴┼╔═╗║╚╝")
+_BOX_DRAWING_CHARS = set(
+    "\u250c\u2500\u2510\u2502\u2514\u2518\u251c\u2524\u252c\u2534\u253c\u2554\u2550\u2557\u2551\u255a\u255d"
+)
 
 
 class _TtyStringIO(io.StringIO):
@@ -207,6 +209,40 @@ def test_sudo_runner_auto_mode_wraps_non_root_and_raises_privilege_error_on_pass
     dry_res = dry_sudo.run(["ip", "link", "show"])
     assert dry_res.returncode == 0
     assert dry.recorded_commands == [("sudo", "-n", "ip", "link", "show")]
+
+
+def test_sudo_runner_wrapping_ssh_runner_preserves_connectivity_error() -> None:
+    ssh_conn_fail = SshRunner(
+        "target.example.invalid",
+        inner=FakeCommandRunner(
+            responses=[
+                CommandResult(
+                    argv=("ssh",),
+                    returncode=255,
+                    stderr="ssh: connect to host target.example.invalid port 22: Connection timed out",
+                )
+            ]
+        ),
+    )
+    remote_sudo = SudoRunner(ssh_conn_fail, mode="always")
+    with pytest.raises(ConnectivityError, match="Connection timed out"):
+        remote_sudo.run(["systemctl", "status", "demo.service"])
+
+    ssh_sudo_pw_fail = SshRunner(
+        "target.example.invalid",
+        inner=FakeCommandRunner(
+            responses=[
+                CommandResult(
+                    argv=("ssh",),
+                    returncode=1,
+                    stderr="sudo: a password is required",
+                )
+            ]
+        ),
+    )
+    remote_sudo_pw = SudoRunner(ssh_sudo_pw_fail, mode="always")
+    with pytest.raises(PrivilegeError, match="NOPASSWD"):
+        remote_sudo_pw.run(["systemctl", "status", "demo.service"])
 
 
 def test_local_runner_and_dry_run_runner_behavior(tmp_path: Path) -> None:
