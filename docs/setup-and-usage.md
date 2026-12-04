@@ -307,8 +307,8 @@ verify:
       enabled: true
       options:
         cwd: "/path/to/workspace/frontend"
-        cmd_template: "npm run typecheck && npm run lint && npm run build:base"
-        probe_cmd: "node -v && npm -v"
+        cmd_template: "sh -c 'npm run typecheck && npm run lint && npm run build:base'"
+        probe_cmd: "sh -c 'node -v && npm -v'"
 ```
 
 Run from anywhere using `--project-root /path/to/workspace` (or `cd /path/to/workspace`):
