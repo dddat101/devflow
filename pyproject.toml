@@ -9,6 +9,7 @@ description = "Standalone 5-stage development workflow toolkit"
 requires-python = ">=3.10"
 dependencies = [
     "pyyaml>=6.0",
+    "rich>=13.0",
 ]
 
 [project.scripts]

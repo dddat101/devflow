@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager
 from typing import Any, Protocol, runtime_checkable
 
 
@@ -24,6 +25,14 @@ class ConsolePresenter(Protocol):
 
     def error(self, message: str) -> None:
         """Emit an error message."""
+        ...
+
+    def live_status(self, message: str) -> AbstractContextManager[None]:
+        """Return a context manager displaying an active spinner or status line."""
+        ...
+
+    def stream_line(self, line: str, *, is_stderr: bool = False) -> None:
+        """Emit one live output line from a running subprocess."""
         ...
 
     def render_result(

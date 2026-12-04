@@ -707,3 +707,34 @@ def test_cli_python_module_entrypoint_and_thin_layering(
                 assert not node.module.startswith("subprocess")
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 assert node.func.id != "print", f"Forbidden print() in {py_file}"
+
+
+def test_cli_keyboard_interrupt_exits_130_cleanly_in_human_and_json_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_basic_project_yaml(tmp_path, build_options={"cwd": ".", "build_cmd_template": "echo ok"})
+    monkeypatch.chdir(tmp_path)
+
+    class _InterruptRunner:
+        def run(self, argv, **_kwargs):
+            raise KeyboardInterrupt()
+
+        def format_command(self, argv) -> str:
+            return " ".join(argv)
+
+    out_human = io.StringIO()
+    err_human = io.StringIO()
+    rc_human = main(["build"], runner=_InterruptRunner(), stdout=out_human, stderr=err_human)
+    assert rc_human == 130
+    assert "Interrupted by user" in out_human.getvalue()
+    assert "Traceback" not in err_human.getvalue()
+
+    out_json = io.StringIO()
+    err_json = io.StringIO()
+    rc_json = main(["build", "--json"], runner=_InterruptRunner(), stdout=out_json, stderr=err_json)
+    assert rc_json == 130
+    payload = _parse_single_json_stdout(out_json.getvalue())
+    assert payload["ok"] is False
+    assert payload["exit_code"] == 130
+    assert payload["error"]["kind"] == "interrupted"

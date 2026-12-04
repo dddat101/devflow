@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -66,6 +67,18 @@ class JsonPresenter:
         """Emit error diagnostics strictly to stderr when ``verbose=True``."""
         if self.verbose:
             self._stderr.write(f"[error] {strip_ansi(message)}\n")
+            self._stderr.flush()
+
+    def live_status(self, message: str) -> AbstractContextManager[None]:
+        """Never pollute stdout; emit step to stderr only when ``verbose=True``."""
+        if self.verbose:
+            self.step(message)
+        return nullcontext()
+
+    def stream_line(self, line: str, *, is_stderr: bool = False) -> None:
+        """Suppress live subprocess streaming on stdout to preserve JSON purity."""
+        if self.verbose:
+            self._stderr.write(strip_ansi(line))
             self._stderr.flush()
 
     def render_result(

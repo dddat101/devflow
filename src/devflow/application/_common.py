@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import re
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timezone
 from typing import Any
 
@@ -30,6 +31,13 @@ class NullPresenter:
 
     def error(self, message: str) -> None:
         del message
+
+    def live_status(self, message: str) -> AbstractContextManager[None]:
+        del message
+        return nullcontext()
+
+    def stream_line(self, line: str, *, is_stderr: bool = False) -> None:
+        del line, is_stderr
 
     def render_result(
         self,

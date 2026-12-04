@@ -1171,6 +1171,22 @@ def main(
                 stderr=stderr,
             )
             return _dispatch(args, presenter, runner=runner, registry=registry)
+    except KeyboardInterrupt:
+        fallback = create_presenter(
+            as_json=bool(args.as_json),
+            no_color=bool(args.no_color),
+            verbose=bool(args.verbose),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        fallback.render_result(
+            _command_label(args),
+            False,
+            130,
+            {},
+            error={"kind": "interrupted", "message": "Interrupted by user (Ctrl+C)."},
+        )
+        return 130
     except OSError as exc:
         fallback = create_presenter(
             as_json=bool(args.as_json),

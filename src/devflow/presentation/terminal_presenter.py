@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, TextIO
 
 _BADGE_ANSI_CODES: dict[str, str] = {
@@ -62,6 +63,17 @@ class TerminalPresenter:
         """Emit an error message to stderr."""
         self._stderr.write(f"{self.badge('FAIL')} {message}\n")
         self._stderr.flush()
+
+    def live_status(self, message: str) -> AbstractContextManager[None]:
+        """Emit a status message immediately before a blocking operation."""
+        self.step(message)
+        return nullcontext()
+
+    def stream_line(self, line: str, *, is_stderr: bool = False) -> None:
+        """Forward live subprocess output directly to stderr/stdout."""
+        stream = self._stderr if is_stderr else self._stdout
+        stream.write(line)
+        stream.flush()
 
     def render_result(
         self,

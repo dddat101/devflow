@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -53,7 +55,136 @@ def _is_sudo_privilege_failure(returncode: int, stderr: str) -> bool:
 
 
 class LocalRunner:
-    """Execute commands on the local host via ``subprocess.run``."""
+    """Execute commands on the local host with optional real-time line streaming."""
+
+    def __init__(
+        self,
+        *,
+        on_stdout: Callable[[str], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
+    ) -> None:
+        self._on_stdout = on_stdout
+        self._on_stderr = on_stderr
+
+    @contextmanager
+    def stream_context(
+        self,
+        *,
+        on_stdout: Callable[[str], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
+    ) -> Iterator[None]:
+        """Temporarily attach live stdout/stderr line callbacks for child commands."""
+        prev_out, prev_err = self._on_stdout, self._on_stderr
+        self._on_stdout = on_stdout
+        self._on_stderr = on_stderr
+        try:
+            yield
+        finally:
+            self._on_stdout = prev_out
+            self._on_stderr = prev_err
+
+    def _run_streaming(
+        self,
+        cmd_argv: tuple[str, ...],
+        *,
+        timeout_s: float | None,
+        merged_env: dict[str, str] | None,
+        cwd: str | Path | None,
+        input_text: str | None,
+    ) -> tuple[int, str, str]:
+        try:
+            proc = subprocess.Popen(
+                list(cmd_argv),
+                stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                env=merged_env,
+                cwd=str(cwd) if cwd is not None else None,
+            )
+        except OSError as exc:
+            raise CommandError(
+                f"Failed to execute command {cmd_argv[0]!r}: {exc}",
+                argv=cmd_argv,
+                returncode=127,
+                stdout="",
+                stderr=str(exc),
+            ) from exc
+
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
+
+        def _drain(
+            stream: object,
+            sink: list[str],
+            callback: Callable[[str], None] | None,
+        ) -> None:
+            if stream is None:
+                return
+            try:
+                for line in iter(stream.readline, ""):  # type: ignore[attr-defined]
+                    sink.append(line)
+                    if callback is not None:
+                        callback(line)
+            finally:
+                try:
+                    stream.close()  # type: ignore[attr-defined]
+                except OSError:
+                    pass
+
+        t_out = threading.Thread(
+            target=_drain,
+            args=(proc.stdout, stdout_chunks, self._on_stdout),
+            daemon=True,
+        )
+        t_err = threading.Thread(
+            target=_drain,
+            args=(proc.stderr, stderr_chunks, self._on_stderr),
+            daemon=True,
+        )
+        t_out.start()
+        t_err.start()
+
+        if input_text is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(input_text)
+            except BrokenPipeError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        try:
+            returncode = proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.wait()
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+            raise CommandError(
+                f"Command timed out after {timeout_s}s: {self.format_command(cmd_argv)}",
+                argv=cmd_argv,
+                returncode=124,
+                stdout="".join(stdout_chunks),
+                stderr="".join(stderr_chunks),
+            ) from exc
+        except KeyboardInterrupt:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            t_out.join(timeout=0.5)
+            t_err.join(timeout=0.5)
+            raise
+
+        t_out.join()
+        t_err.join()
+        return returncode, "".join(stdout_chunks), "".join(stderr_chunks)
 
     def run(
         self,
@@ -72,40 +203,52 @@ class LocalRunner:
             merged_env = {**os.environ, **{str(k): str(v) for k, v in env.items()}}
 
         started = time.monotonic()
-        try:
-            proc = subprocess.run(
-                list(cmd_argv),
-                input=input_text,
-                text=True,
-                capture_output=True,
-                check=False,
-                timeout=timeout_s,
-                env=merged_env,
-                cwd=str(cwd) if cwd is not None else None,
+        if self._on_stdout is not None or self._on_stderr is not None:
+            returncode, out_text, err_text = self._run_streaming(
+                cmd_argv,
+                timeout_s=timeout_s,
+                merged_env=merged_env,
+                cwd=cwd,
+                input_text=input_text,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise CommandError(
-                f"Command timed out after {timeout_s}s: {self.format_command(cmd_argv)}",
-                argv=cmd_argv,
-                returncode=124,
-                stdout=_coerce_stream_text(exc.stdout),
-                stderr=_coerce_stream_text(exc.stderr),
-            ) from exc
-        except OSError as exc:
-            raise CommandError(
-                f"Failed to execute command {cmd_argv[0]!r}: {exc}",
-                argv=cmd_argv,
-                returncode=127,
-                stdout="",
-                stderr=str(exc),
-            ) from exc
+        else:
+            try:
+                proc = subprocess.run(
+                    list(cmd_argv),
+                    input=input_text,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=timeout_s,
+                    env=merged_env,
+                    cwd=str(cwd) if cwd is not None else None,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise CommandError(
+                    f"Command timed out after {timeout_s}s: {self.format_command(cmd_argv)}",
+                    argv=cmd_argv,
+                    returncode=124,
+                    stdout=_coerce_stream_text(exc.stdout),
+                    stderr=_coerce_stream_text(exc.stderr),
+                ) from exc
+            except OSError as exc:
+                raise CommandError(
+                    f"Failed to execute command {cmd_argv[0]!r}: {exc}",
+                    argv=cmd_argv,
+                    returncode=127,
+                    stdout="",
+                    stderr=str(exc),
+                ) from exc
+            returncode = proc.returncode
+            out_text = proc.stdout or ""
+            err_text = proc.stderr or ""
 
         duration_s = time.monotonic() - started
         result = CommandResult(
             argv=cmd_argv,
-            returncode=proc.returncode,
-            stdout=proc.stdout or "",
-            stderr=proc.stderr or "",
+            returncode=returncode,
+            stdout=out_text,
+            stderr=err_text,
             duration_s=duration_s,
         )
         if check and result.returncode != 0:

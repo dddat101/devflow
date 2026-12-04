@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -192,6 +193,48 @@ class ExecutionService:
         self._runner = runner
         self._presenter = ensure_presenter(presenter)
 
+    def _stream_to_presenter(self, *, enabled: bool = True) -> AbstractContextManager[None]:
+        if not enabled or self._runner is None:
+            return nullcontext()
+        stream_ctx = getattr(self._runner, "stream_context", None)
+        if not callable(stream_ctx):
+            return nullcontext()
+        return stream_ctx(
+            on_stdout=lambda line: self._presenter.stream_line(line, is_stderr=False),
+            on_stderr=lambda line: self._presenter.stream_line(line, is_stderr=True),
+        )
+
+    def _emit_build_context(
+        self,
+        *,
+        effective_target: str | None,
+        clean: bool,
+        env_name: str | None,
+    ) -> None:
+        opts = self._config.build.options
+        adapter_name = self._config.build.adapter
+        resolved_profile = effective_target or str(opts.get("default_profile", "") or "default")
+        if adapter_name == "remote_ssh":
+            host = str(opts.get("host", "")).strip()
+            user = str(opts.get("user", "")).strip()
+            port = opts.get("port", 22)
+            remote_dir = str(opts.get("remote_source_dir", "")).strip()
+            if host:
+                endpoint = f"{user}@{host}:{port}" if user else f"{host}:{port}"
+                self._presenter.info(f"Build target : {endpoint} (profile={resolved_profile})")
+            if remote_dir:
+                self._presenter.info(f"Remote source: {remote_dir}")
+        else:
+            cwd = str(opts.get("cwd", ".") or ".")
+            self._presenter.info(f"Build target : profile={resolved_profile}, cwd={cwd}")
+        flags: list[str] = []
+        if clean:
+            flags.append("clean=yes")
+        if env_name:
+            flags.append(f"env={env_name}")
+        if flags:
+            self._presenter.info("Build options: " + ", ".join(flags))
+
     def status(
         self,
         *,
@@ -217,12 +260,15 @@ class ExecutionService:
                 runner=self._runner,
                 project_root=self._config.project_root,
             )
-            source_status = invoke_with_supported_kwargs(
-                source_adapter.inspect_status,
-                self._config.project_root,
-                self._config.source.options,
-                optional_kwargs={"dry_run": dry_run},
-            )
+            with self._presenter.live_status(
+                f"Checking source repository ({self._config.source.adapter})..."
+            ):
+                source_status = invoke_with_supported_kwargs(
+                    source_adapter.inspect_status,
+                    self._config.project_root,
+                    self._config.source.options,
+                    optional_kwargs={"dry_run": dry_run},
+                )
 
         dut_probe: VerifyResult | None = None
         probe_error = ""
@@ -242,15 +288,16 @@ class ExecutionService:
                 project_root=self._config.project_root,
             )
             try:
-                dut_probe = invoke_with_supported_kwargs(
-                    verify_adapter.verify,
-                    self._config.project_root,
-                    suite_cfg.options,
-                    suite=suite_name,
-                    dry_run=dry_run,
-                    probe=True,
-                    optional_kwargs={"netns": netns, "host_net": host_net},
-                )
+                with self._presenter.live_status(f"Probing target DUT ({suite_name})..."):
+                    dut_probe = invoke_with_supported_kwargs(
+                        verify_adapter.verify,
+                        self._config.project_root,
+                        suite_cfg.options,
+                        suite=suite_name,
+                        dry_run=dry_run,
+                        probe=True,
+                        optional_kwargs={"netns": netns, "host_net": host_net},
+                    )
             except (ConnectivityError, ExecutionError, PrivilegeError) as exc:
                 probe_error = str(exc)
                 self._presenter.warn(f"DUT probe unavailable: {probe_error}")
@@ -309,6 +356,11 @@ class ExecutionService:
         )
 
         effective_target = target if target is not None else profile
+        self._emit_build_context(
+            effective_target=effective_target,
+            clean=clean,
+            env_name=env_name,
+        )
         optional_kwargs: dict[str, Any] = {}
         if profile is not None:
             optional_kwargs["profile"] = profile
@@ -320,22 +372,25 @@ class ExecutionService:
             optional_kwargs["extra_args"] = extra_args
 
         try:
-            build_result = invoke_with_supported_kwargs(
-                build_adapter.build,
-                self._config.project_root,
-                self._config.build.options,
-                target=effective_target,
-                dry_run=dry_run,
-                optional_kwargs=optional_kwargs,
-            )
+            with self._stream_to_presenter(enabled=not dry_run):
+                build_result = invoke_with_supported_kwargs(
+                    build_adapter.build,
+                    self._config.project_root,
+                    self._config.build.options,
+                    target=effective_target,
+                    dry_run=dry_run,
+                    optional_kwargs=optional_kwargs,
+                )
         except DevflowError as exc:
+            self._presenter.error(f"Build failed: {exc}")
             triage_findings: tuple[TriageFinding, ...] = ()
             triage_raw = ""
             if triage and not isinstance(exc, (ConfigError, ConnectivityError, PrivilegeError)):
                 try:
-                    triage_findings, triage_raw = self._collect_build_triage(
-                        build_adapter, dry_run=dry_run
-                    )
+                    with self._presenter.live_status("Running build log triage..."):
+                        triage_findings, triage_raw = self._collect_build_triage(
+                            build_adapter, dry_run=dry_run
+                        )
                 except DevflowError:
                     pass
             if (
@@ -360,9 +415,10 @@ class ExecutionService:
         triage_findings = ()
         triage_raw = ""
         if triage:
-            triage_findings, triage_raw = self._collect_build_triage(
-                build_adapter, dry_run=dry_run
-            )
+            with self._presenter.live_status("Running build log triage..."):
+                triage_findings, triage_raw = self._collect_build_triage(
+                    build_adapter, dry_run=dry_run
+                )
 
         evidence_path: str | None = None
         triage_evidence_path: str | None = None
@@ -457,15 +513,31 @@ class ExecutionService:
             str(resolved_image) if resolved_image is not None else None
         )
 
-        try:
-            deploy_result = invoke_with_supported_kwargs(
-                deploy_adapter.deploy,
-                self._config.project_root,
-                self._config.deploy.options,
-                target=effective_target,
-                dry_run=dry_run,
-                optional_kwargs=optional_kwargs,
+        if effective_target:
+            self._presenter.info(f"Deploy image : {effective_target}")
+        if netns is not None or host_net:
+            net_label = "host" if host_net else str(netns)
+            self._presenter.info(f"Target netns : {net_label}")
+
+        use_spinner = self._config.deploy.adapter == "netlab_dut" and not dry_run
+        deploy_ctx: AbstractContextManager[None] = (
+            self._presenter.live_status(
+                "Upgrading DUT firmware via netlab (transfer, flash, reboot)..."
             )
+            if use_spinner
+            else self._stream_to_presenter(enabled=not dry_run)
+        )
+
+        try:
+            with deploy_ctx:
+                deploy_result = invoke_with_supported_kwargs(
+                    deploy_adapter.deploy,
+                    self._config.project_root,
+                    self._config.deploy.options,
+                    target=effective_target,
+                    dry_run=dry_run,
+                    optional_kwargs=optional_kwargs,
+                )
         except DevflowError as exc:
             if (
                 resolved_run_id is not None
@@ -559,8 +631,10 @@ class ExecutionService:
 
         for suite_name, suite_cfg, adapter, stamp, suite_ev_dir, optional_kwargs in prepared:
             self._presenter.step(
-                f"Running verification suite '{suite_name}' ({suite_cfg.adapter})"
+                f"Running verification suite '{suite_name}' ({suite_cfg.adapter}, mode={normalized_mode})"
             )
+            if scenario:
+                self._presenter.info(f"Scenario     : {scenario}")
             if (
                 suite_ev_dir is not None
                 and suite_cfg.adapter == "command"
@@ -568,15 +642,27 @@ class ExecutionService:
             ):
                 suite_ev_dir.mkdir(parents=True, exist_ok=True)
 
-            try:
-                res = invoke_with_supported_kwargs(
-                    adapter.verify,
-                    self._config.project_root,
-                    suite_cfg.options,
-                    suite=suite_name,
-                    dry_run=dry_run,
-                    optional_kwargs=optional_kwargs,
+            is_json_subcmd = (
+                suite_cfg.adapter == "netlab" and normalized_mode in {"probe", "stats"}
+            )
+            verify_ctx: AbstractContextManager[None] = (
+                self._presenter.live_status(
+                    f"Running netlab DUT {normalized_mode} ({suite_name})..."
                 )
+                if (is_json_subcmd and not dry_run)
+                else self._stream_to_presenter(enabled=not dry_run)
+            )
+
+            try:
+                with verify_ctx:
+                    res = invoke_with_supported_kwargs(
+                        adapter.verify,
+                        self._config.project_root,
+                        suite_cfg.options,
+                        suite=suite_name,
+                        dry_run=dry_run,
+                        optional_kwargs=optional_kwargs,
+                    )
             except DevflowError as exc:
                 if (
                     resolved_run_id is not None

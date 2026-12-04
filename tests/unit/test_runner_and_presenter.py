@@ -28,6 +28,7 @@ from devflow.ports.presenter import ConsolePresenter
 from devflow.ports.runner import CommandResult, CommandRunner
 from devflow.presentation import (
     JsonPresenter,
+    RichPresenter,
     TerminalPresenter,
     create_presenter,
 )
@@ -453,7 +454,7 @@ def test_create_presenter_respects_json_no_color_and_tty(
         stdout=io.StringIO(),
         stderr=io.StringIO(),
     )
-    assert isinstance(non_tty_p, TerminalPresenter)
+    assert isinstance(non_tty_p, RichPresenter)
     assert non_tty_p.color is False
 
     tty_p = create_presenter(
@@ -463,7 +464,7 @@ def test_create_presenter_respects_json_no_color_and_tty(
         stdout=_TtyStringIO(),
         stderr=io.StringIO(),
     )
-    assert isinstance(tty_p, TerminalPresenter)
+    assert isinstance(tty_p, RichPresenter)
     assert tty_p.color is True
 
     no_color_flag_p = create_presenter(
@@ -473,8 +474,19 @@ def test_create_presenter_respects_json_no_color_and_tty(
         stdout=_TtyStringIO(),
         stderr=io.StringIO(),
     )
-    assert isinstance(no_color_flag_p, TerminalPresenter)
+    assert isinstance(no_color_flag_p, RichPresenter)
     assert no_color_flag_p.color is False
+
+    plain_p = create_presenter(
+        as_json=False,
+        no_color=False,
+        verbose=False,
+        stdout=_TtyStringIO(),
+        stderr=io.StringIO(),
+        use_rich=False,
+    )
+    assert isinstance(plain_p, TerminalPresenter)
+    assert plain_p.color is True
 
     monkeypatch.setenv("NO_COLOR", "1")
     no_color_env_p = create_presenter(
@@ -484,5 +496,63 @@ def test_create_presenter_respects_json_no_color_and_tty(
         stdout=_TtyStringIO(),
         stderr=io.StringIO(),
     )
-    assert isinstance(no_color_env_p, TerminalPresenter)
+    assert isinstance(no_color_env_p, RichPresenter)
     assert no_color_env_p.color is False
+
+
+def test_rich_presenter_streaming_live_status_and_tables() -> None:
+    out = io.StringIO()
+    err = io.StringIO()
+    presenter = RichPresenter(out, err, color=False, verbose=False)
+    assert isinstance(presenter, ConsolePresenter)
+
+    presenter.step("Starting build")
+    with presenter.live_status("Checking remote host..."):
+        presenter.stream_line("[1/10] Compiling [module_a]\n")
+        presenter.stream_line("[ERROR] raw bracket line\n", is_stderr=True)
+    presenter.render_result(
+        "verify",
+        True,
+        0,
+        {
+            "results": [{"suite": "api", "passed": True, "total": 4}],
+            "stage": "stale",
+        },
+        warnings=["Minor warning"],
+    )
+
+    err_text = err.getvalue()
+    assert "[INFO] Starting build" in err_text
+    assert "[1/10] Compiling [module_a]" in err_text
+    assert "[ERROR] raw bracket line" in err_text
+
+    out_text = out.getvalue()
+    assert "\x1b[" not in out_text
+    assert "[PASS] verify (exit_code=0)" in out_text
+    assert "results[0].suite" in out_text
+    assert "[STALE]" in out_text
+    assert "[WARN] Minor warning" in out_text
+
+
+def test_local_runner_streams_stdout_and_stderr_in_real_time() -> None:
+    runner = LocalRunner()
+    streamed_out: list[str] = []
+    streamed_err: list[str] = []
+
+    with runner.stream_context(
+        on_stdout=streamed_out.append,
+        on_stderr=streamed_err.append,
+    ):
+        result = runner.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; print('line-1', flush=True); print('err-1', file=sys.stderr, flush=True); print('line-2', flush=True)",
+            ]
+        )
+
+    assert result.returncode == 0
+    assert result.stdout == "line-1\nline-2\n"
+    assert result.stderr == "err-1\n"
+    assert streamed_out == ["line-1\n", "line-2\n"]
+    assert streamed_err == ["err-1\n"]
