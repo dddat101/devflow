@@ -665,3 +665,61 @@ def test_template_substitution_is_single_pass_and_protocol_calls_work(tmp_path: 
     assert proto_res.target == "proto-p"
     assert proto_res.artifacts == (str(artifact),)
     assert proto_runner.calls[0].argv == ("make", "proto-p")
+
+
+def test_command_and_remote_ssh_build_append_extra_args_when_placeholder_omitted(
+    tmp_path: Path,
+) -> None:
+    # 1. CommandBuildAdapter with generic preset template ("make {profile}")
+    generic_runner = FakeCommandRunner(
+        responses=[CommandResult(argv=("make",), returncode=0, stdout="ok\n")]
+    )
+    generic_adapter = CommandBuildAdapter(
+        {"build_cmd_template": "make {profile}"},
+        runner=generic_runner,
+        project_root=tmp_path,
+    )
+    generic_res = generic_adapter.build(profile="release", extra_args=["-j4", "V=1"])
+    assert generic_res.command == ("make", "release", "-j4", "V=1")
+    assert generic_runner.calls[0].argv == ("make", "release", "-j4", "V=1")
+
+    # 2. CommandBuildAdapter with python preset template ("python3 -m compileall -q src")
+    py_runner = FakeCommandRunner(
+        responses=[CommandResult(argv=("python3",), returncode=0, stdout="ok\n")]
+    )
+    py_adapter = CommandBuildAdapter(
+        {"build_cmd_template": "python3 -m compileall -q src"},
+        runner=py_runner,
+        project_root=tmp_path,
+    )
+    py_res = py_adapter.build(extra_args='-f -x "ignored dir"')
+    assert py_res.command == ("python3", "-m", "compileall", "-q", "src", "-f", "-x", "ignored dir")
+    assert py_runner.calls[0].argv == (
+        "python3",
+        "-m",
+        "compileall",
+        "-q",
+        "src",
+        "-f",
+        "-x",
+        "ignored dir",
+    )
+
+    # 3. RemoteSshBuildAdapter when {extra_args} is omitted from build_cmd_template
+    ssh_runner = FakeCommandRunner(
+        responses=[CommandResult(argv=("ssh",), returncode=0, stdout="ok\n")]
+    )
+    ssh_adapter = RemoteSshBuildAdapter(
+        {
+            "host": "builder.example.invalid",
+            "user": "ci",
+            "remote_source_dir": "/opt/src",
+            "build_cmd_template": "make {profile}",
+        },
+        runner=ssh_runner,
+        project_root=tmp_path,
+    )
+    ssh_adapter.build(profile="board-a", extra_args=["-j8", "TAG=v 1"])
+    ssh_cmd = ssh_runner.calls[0].argv[-1]
+    parsed = shlex.split(ssh_cmd)
+    assert "make board-a -j8 'TAG=v 1'" in parsed[-1]

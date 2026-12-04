@@ -20,9 +20,10 @@ from devflow.adapters.registry import (
     ensure_options_mapping,
     reject_unknown_keys,
     require_str,
+    require_str_tuple,
 )
 from devflow.domain.exceptions import ConfigError
-from devflow.domain.models import DeployResult
+from devflow.domain.models import DeployResult, EnvOptionValue
 from devflow.infra.runner import LocalRunner
 from devflow.ports.runner import CommandRunner
 
@@ -81,19 +82,24 @@ class CommandDeployAdapter:
             allow_empty=True,
         )
         raw_extra = data.get("extra_args", ())
-        if isinstance(raw_extra, (bytes, bool, int, float)):
-            raise ConfigError(
-                f"Expected list or string for 'deploy.command.options.extra_args', "
-                f"got {type(raw_extra).__name__}"
+        if isinstance(raw_extra, EnvOptionValue) and raw_extra.strip().startswith("["):
+            extra_args = require_str_tuple(
+                raw_extra, field="deploy.command.options.extra_args"
             )
-        if isinstance(raw_extra, Sequence) and not isinstance(raw_extra, str):
-            for idx, item in enumerate(raw_extra):
-                if not isinstance(item, str):
-                    raise ConfigError(
-                        f"Expected string at 'deploy.command.options.extra_args[{idx}]', "
-                        f"got {type(item).__name__}"
-                    )
-        extra_args = coerce_extra_args_tokens(raw_extra)
+        else:
+            if isinstance(raw_extra, (bytes, bool, int, float)):
+                raise ConfigError(
+                    f"Expected list or string for 'deploy.command.options.extra_args', "
+                    f"got {type(raw_extra).__name__}"
+                )
+            if isinstance(raw_extra, Sequence) and not isinstance(raw_extra, str):
+                for idx, item in enumerate(raw_extra):
+                    if not isinstance(item, str):
+                        raise ConfigError(
+                            f"Expected string at 'deploy.command.options.extra_args[{idx}]', "
+                            f"got {type(item).__name__}"
+                        )
+            extra_args = coerce_extra_args_tokens(raw_extra)
 
         return CommandDeployOptions(
             cwd=cwd,

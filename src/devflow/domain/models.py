@@ -10,6 +10,10 @@ from typing import Any
 from devflow.domain.exceptions import ConfigError
 
 
+class EnvOptionValue(str):
+    """Marker string subclass identifying an option value sourced from environment overrides."""
+
+
 class Stage(str, Enum):
     """Ordered 5-stage workflow phases."""
 
@@ -507,6 +511,7 @@ __all__ = [
     "ApprovalRecord",
     "BuildResult",
     "DeployResult",
+    "EnvOptionValue",
     "EvidenceRef",
     "GateOverrideRecord",
     "SourceStatus",

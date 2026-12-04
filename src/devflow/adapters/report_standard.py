@@ -7,7 +7,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from devflow.adapters.registry import ensure_options_mapping, reject_unknown_keys
+from devflow.adapters.registry import (
+    ensure_options_mapping,
+    reject_unknown_keys,
+    require_str_tuple,
+)
 from devflow.domain.exceptions import ConfigError
 from devflow.domain.models import AcceptanceReport, EvidenceRef, StageRecord
 from devflow.domain.stages import STAGE_ORDER
@@ -24,19 +28,14 @@ def _md_cell(value: Any) -> str:
 def _validate_formats(raw: Any) -> tuple[str, ...]:
     if raw is None:
         return ("markdown", "json")
-    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
-        raise ConfigError(
-            f"Expected list/tuple of formats for 'report.standard.options.formats', "
-            f"got {type(raw).__name__}"
-        )
+    raw_items = require_str_tuple(
+        raw,
+        field="report.standard.options.formats",
+        allow_empty_item=False,
+    )
     cleaned: list[str] = []
     seen: set[str] = set()
-    for idx, item in enumerate(raw):
-        if not isinstance(item, str):
-            raise ConfigError(
-                f"Expected string at 'report.standard.options.formats[{idx}]', "
-                f"got {type(item).__name__}"
-            )
+    for idx, item in enumerate(raw_items):
         if item not in _VALID_FORMATS:
             raise ConfigError(
                 f"Invalid report format {item!r} at 'report.standard.options.formats[{idx}]'; "

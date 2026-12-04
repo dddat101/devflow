@@ -1000,3 +1000,102 @@ def test_edge_cases_mutual_exclusion_junit_testsuite_root_and_manifest_schema(
         NetlabVerifyAdapter({}, runner=bad_manifest_runner, project_root=tmp_path).verify(
             tmp_path, {}, evidence_dir=bad_ev
         )
+
+
+def test_netlab_adapters_omit_netns_and_host_net_when_unset_and_honor_explicit_host_net(
+    tmp_path: Path,
+) -> None:
+    from devflow.adapters.deploy_netlab_dut import resolve_netns_selection
+
+    assert resolve_netns_selection("") == ("", False)
+    assert resolve_netns_selection("   ") == ("", False)
+    assert resolve_netns_selection("", host_net=True) == ("", True)
+    assert resolve_netns_selection("", netns="") == ("", True)
+    assert resolve_netns_selection("ns-pc", netns="") == ("", True)
+    assert resolve_netns_selection("ns-pc") == ("ns-pc", False)
+
+    fw_file = tmp_path / "fw.bin"
+    fw_file.write_bytes(b"FW")
+    unset_opts = {"netlab_profile": "physical", "default_netns": "", "use_sudo": "never"}
+
+    deploy_runner = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=(), returncode=0, stdout=_netlab_upgrade_ok_json()),
+            CommandResult(argv=(), returncode=0, stdout=_netlab_upgrade_ok_json()),
+            CommandResult(argv=(), returncode=0, stdout=_netlab_upgrade_ok_json()),
+        ]
+    )
+    deploy_adapter = NetlabDutDeployAdapter(
+        unset_opts, runner=deploy_runner, project_root=tmp_path
+    )
+    deploy_adapter.deploy(tmp_path, unset_opts, target=str(fw_file))
+    unset_deploy_argv = deploy_runner.calls[0].argv
+    assert "--netns" not in unset_deploy_argv
+    assert "--host-net" not in unset_deploy_argv
+
+    deploy_adapter.deploy(tmp_path, unset_opts, target=str(fw_file), host_net=True)
+    assert "--host-net" in deploy_runner.calls[1].argv
+    assert "--netns" not in deploy_runner.calls[1].argv
+
+    deploy_adapter.deploy(tmp_path, unset_opts, target=str(fw_file), netns="ns-override")
+    ovr_argv = deploy_runner.calls[2].argv
+    assert "--netns" in ovr_argv and ovr_argv[ovr_argv.index("--netns") + 1] == "ns-override"
+    assert "--host-net" not in ovr_argv
+
+    verify_runner = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=(), returncode=0, stdout=_netlab_probe_ok_json()),
+            CommandResult(argv=(), returncode=0, stdout=_netlab_status_ok_json()),
+            CommandResult(argv=(), returncode=0, stdout=_netlab_probe_ok_json()),
+        ]
+    )
+    verify_adapter = NetlabVerifyAdapter(
+        unset_opts, runner=verify_runner, project_root=tmp_path
+    )
+    verify_adapter.verify(tmp_path, unset_opts, probe=True)
+    assert "--netns" not in verify_runner.calls[0].argv
+    assert "--host-net" not in verify_runner.calls[0].argv
+
+    verify_adapter.verify(tmp_path, unset_opts, stats=True)
+    assert "--netns" not in verify_runner.calls[1].argv
+    assert "--host-net" not in verify_runner.calls[1].argv
+
+    verify_adapter.verify(tmp_path, unset_opts, probe=True, host_net=True)
+    assert "--host-net" in verify_runner.calls[2].argv
+    assert "--netns" not in verify_runner.calls[2].argv
+
+
+def test_discover_netlab_artifacts_tolerates_malformed_auxiliary_json_and_validates_scorecard(
+    tmp_path: Path,
+) -> None:
+    from devflow.adapters import discover_netlab_artifacts
+
+    ev_dir = tmp_path / "evidence"
+    tc_dir = ev_dir / "tc_wr_01"
+    tc_dir.mkdir(parents=True)
+
+    # 0-byte and truncated auxiliary JSON outputs plus non-dict JSON must be tolerated.
+    (tc_dir / "python_forward.json").write_text("", encoding="utf-8")
+    (tc_dir / "iperf3_reverse.json").write_text('{"intervals": [', encoding="utf-8")
+    (tc_dir / "raw_array.json").write_text("[1, 2, 3]\n", encoding="utf-8")
+
+    sc_path = _write_scorecard_json(
+        tc_dir / "scorecard.json",
+        test_id="TC-WR-01",
+        verdict="PASS",
+        summary="Wire rate ok",
+    )
+    _write_capture_manifest_json(ev_dir, test_id="TC-WR-01", outcome="passed")
+
+    artifacts = discover_netlab_artifacts(ev_dir)
+    assert len(artifacts.scorecards) == 1
+    assert artifacts.scorecards[0][0] == sc_path
+    assert artifacts.scorecards[0][1]["test_id"] == "TC-WR-01"
+    assert artifacts.manifest_path == ev_dir / "captures" / "manifest.json"
+
+    # Malformed scorecard JSON itself must still fail strictly.
+    bad_sc_dir = tmp_path / "bad_sc_ev"
+    bad_sc_dir.mkdir(parents=True)
+    (bad_sc_dir / "scorecard.json").write_text("{broken", encoding="utf-8")
+    with pytest.raises(ExecutionError, match="Scorecard"):
+        discover_netlab_artifacts(bad_sc_dir)

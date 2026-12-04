@@ -310,11 +310,9 @@ class PytestVerifyAdapter:
         opts: PytestVerifyOptions,
         *,
         effective_netns: str,
-        netns: str | None,
-        host_net: bool,
+        use_host_net: bool,
     ) -> tuple[str, ...]:
-        explicit_host = host_net or (netns is not None and not netns.strip())
-        if explicit_host:
+        if use_host_net:
             if opts.host_net_arg.strip():
                 return tuple(shlex.split(opts.host_net_arg.strip()))
             return ()
@@ -350,7 +348,7 @@ class PytestVerifyAdapter:
             scenario,
             extra_bases=(work_dir, root),
         )
-        effective_netns, _ = resolve_netns_selection(
+        effective_netns, use_host_net = resolve_netns_selection(
             opts.default_netns,
             netns=netns,
             host_net=host_net,
@@ -377,8 +375,7 @@ class PytestVerifyAdapter:
             self._build_netns_args(
                 opts,
                 effective_netns=effective_netns,
-                netns=netns,
-                host_net=host_net,
+                use_host_net=use_host_net,
             )
         )
 

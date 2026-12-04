@@ -73,16 +73,15 @@ def resolve_netns_selection(
     netns: str | None = None,
     host_net: bool = False,
 ) -> tuple[str, bool]:
-    """Resolve effective network namespace and whether host-network override is active."""
+    """Resolve effective network namespace and whether explicit host-network override is active."""
     if host_net and netns is not None and netns.strip():
         raise ConfigError("Cannot specify both 'netns' and 'host_net=True'.")
-    if host_net:
+    use_host_net = host_net or (netns is not None and not netns.strip())
+    if use_host_net:
         return ("", True)
     if netns is not None:
-        cleaned = netns.strip()
-        return (cleaned, not bool(cleaned))
-    cleaned_default = default_netns.strip()
-    return (cleaned_default, not bool(cleaned_default))
+        return (netns.strip(), False)
+    return (default_netns.strip(), False)
 
 
 def select_sudo_runner(
@@ -360,7 +359,7 @@ class NetlabDutDeployAdapter:
         argv.extend(["dut", "upgrade", str(image_path)])
         if use_host_net:
             argv.append("--host-net")
-        else:
+        elif effective_netns:
             argv.extend(["--netns", effective_netns])
         argv.extend(["--port", str(effective_port)])
         if not reboot:
@@ -373,7 +372,8 @@ class NetlabDutDeployAdapter:
         argv.append("--json")
 
         cmd_res, payload = run_netlab_dut_json(exec_runner, argv, is_dry=is_dry, cwd=root)
-        host_label = f"{opts.netlab_profile}:{effective_netns or 'host-net'}"
+        ns_label = effective_netns or ("host-net" if use_host_net else "profile")
+        host_label = f"{opts.netlab_profile}:{ns_label}"
 
         if payload is None:
             return DeployResult(

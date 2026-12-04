@@ -13,3 +13,4 @@ htmlcov/
 .venv/
 venv/
 .devflow/
+devflow.local.yaml

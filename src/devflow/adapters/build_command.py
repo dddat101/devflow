@@ -14,9 +14,11 @@ from devflow.adapters.registry import (
     ensure_options_mapping,
     reject_unknown_keys,
     require_str,
+    require_str_mapping,
+    require_str_tuple,
 )
 from devflow.domain.exceptions import ConfigError, ExecutionError
-from devflow.domain.models import BuildResult, TriageFinding
+from devflow.domain.models import BuildResult, EnvOptionValue, TriageFinding
 from devflow.infra.runner import DryRunRunner, LocalRunner
 from devflow.ports.runner import CommandRunner
 
@@ -93,20 +95,7 @@ class TriageReport:
 
 def validate_env_map(raw_env_map: Any, *, context: str) -> Mapping[str, str]:
     """Validate an ``env_map`` option as a frozen mapping of ``str -> str``."""
-    if raw_env_map is None:
-        return MappingProxyType({})
-    if not isinstance(raw_env_map, Mapping):
-        raise ConfigError(f"Expected mapping for '{context}', got {type(raw_env_map).__name__}")
-    clean: dict[str, str] = {}
-    for k, v in raw_env_map.items():
-        if not isinstance(k, str) or not k.strip():
-            raise ConfigError(f"Keys in '{context}' must be non-empty strings.")
-        if not isinstance(v, str):
-            raise ConfigError(
-                f"Values in '{context}' must be strings, got {type(v).__name__} for '{k}'."
-            )
-        clean[k] = v
-    return MappingProxyType(clean)
+    return require_str_mapping(raw_env_map, field=context)
 
 
 def validate_triage_patterns(
@@ -117,6 +106,8 @@ def validate_triage_patterns(
     """Validate optional custom triage regex strings."""
     if raw_patterns is None:
         return None
+    if isinstance(raw_patterns, EnvOptionValue):
+        raw_patterns = require_str_tuple(raw_patterns, field=context, allow_empty_item=False)
     if isinstance(raw_patterns, (str, bytes)) or not isinstance(raw_patterns, Sequence):
         raise ConfigError(f"Expected list of regex strings for '{context}'.")
     validated: list[str] = []
@@ -129,7 +120,7 @@ def validate_triage_patterns(
             raise ConfigError(
                 f"Invalid regex at '{context}[{idx}]' ({item!r}): {exc}"
             ) from exc
-        validated.append(item)
+        validated.append(str(item) if type(item) is not str else item)
     return tuple(validated)
 
 
@@ -535,13 +526,16 @@ class CommandBuildAdapter:
             clean_res = active_runner.run(clean_argv, cwd=work_dir, check=True)
             total_duration += clean_res.duration_s
 
+        extra_tokens = coerce_extra_args_tokens(extra_args)
         build_cmd = render_command_template(
             opts.build_cmd_template,
             profile=effective_profile,
             env_flag=env_flag,
-            extra_args=extra_args,
+            extra_args=extra_tokens,
         )
         build_argv = self._split_command(build_cmd)
+        if "{extra_args}" not in opts.build_cmd_template and extra_tokens:
+            build_argv = build_argv + extra_tokens
         build_res = active_runner.run(build_argv, cwd=work_dir, check=True)
         total_duration += build_res.duration_s
 

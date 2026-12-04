@@ -18,6 +18,7 @@ from devflow.config.models import (
     WorkflowConfig,
 )
 from devflow.domain.exceptions import ConfigError
+from devflow.domain.models import EnvOptionValue
 from devflow.domain.stages import Stage
 
 _SCHEMA_VERSION = 1
@@ -246,7 +247,7 @@ def _env_to_override_dict(env: Mapping[str, str]) -> dict[str, Any]:
                 raise ConfigError(f"Section '{section}' does not support options in '{key}'")
             option_path = [part.lower() for part in parts[2:]]
             sec_options = overrides.setdefault(section, {}).setdefault("options", {})
-            _set_nested_option(sec_options, option_path, value)
+            _set_nested_option(sec_options, option_path, EnvOptionValue(value))
             continue
 
         if section == "verify" and parts[1].lower() == "suites" and len(parts) >= 4:
@@ -264,7 +265,7 @@ def _env_to_override_dict(env: Mapping[str, str]) -> dict[str, Any]:
             elif len(parts) >= 5 and sub == "options":
                 option_path = [part.lower() for part in parts[4:]]
                 suite_opts = suite_dict.setdefault("options", {})
-                _set_nested_option(suite_opts, option_path, value)
+                _set_nested_option(suite_opts, option_path, EnvOptionValue(value))
             else:
                 raise ConfigError(f"Invalid verify suite override key: '{key}'")
             continue

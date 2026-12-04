@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from devflow.adapters import create_default_registry
 from devflow.config.loader import load_devflow_config
 from devflow.config.models import (
     AdapterSectionConfig,
@@ -262,3 +263,131 @@ def test_config_loader_rejects_bad_explicit_path_yaml_schema_and_stages(tmp_path
     )
     with pytest.raises(ConfigError):
         load_devflow_config(tmp_path, env={})
+
+
+def test_env_option_overrides_coerce_non_string_adapter_options_while_keeping_yaml_strict(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "devflow.yaml").write_text(
+        """
+schema_version: 1
+build:
+  adapter: remote_ssh
+  enabled: true
+  options:
+    host: builder.example.invalid
+    port: 22
+    user: ci
+    remote_source_dir: /opt/fw
+    default_profile: default
+    build_cmd_template: "make {profile}"
+deploy:
+  adapter: netlab_dut
+  enabled: true
+  options:
+    netlab_profile: physical
+    allow_same_bank: false
+    reboot_timeout_s: 180.0
+verify:
+  adapter: pytest
+  enabled: true
+  default_suite: api
+  suites:
+    api:
+      adapter: pytest
+      enabled: true
+      options:
+        cwd: .
+        test_root: tests
+        default_args: ["-q"]
+        junit_xml: true
+report:
+  adapter: standard
+  enabled: true
+  options:
+    formats: ["markdown", "json"]
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    env = {
+        "DEVFLOW_BUILD__OPTIONS__PORT": "2222",
+        "DEVFLOW_BUILD__OPTIONS__DEFAULT_PROFILE": "1234",
+        "DEVFLOW_BUILD__OPTIONS__ENV_MAP": '{"prod": "--release"}',
+        "DEVFLOW_DEPLOY__OPTIONS__ALLOW_SAME_BANK": "true",
+        "DEVFLOW_DEPLOY__OPTIONS__REBOOT_TIMEOUT_S": "45.5",
+        "DEVFLOW_VERIFY__SUITES__API__OPTIONS__JUNIT_XML": "false",
+        "DEVFLOW_VERIFY__SUITES__API__OPTIONS__DEFAULT_ARGS": '["-v","-s"]',
+        "DEVFLOW_REPORT__OPTIONS__FORMATS": "json",
+    }
+    cfg = load_devflow_config(tmp_path, env=env)
+    registry = create_default_registry()
+
+    build_adapter = registry.resolve(
+        "build", cfg.build.adapter, cfg.build.options, project_root=tmp_path
+    )
+    assert build_adapter.options.port == 2222
+    assert isinstance(build_adapter.options.port, int)
+    assert build_adapter.options.default_profile == "1234"
+    assert type(build_adapter.options.default_profile) is str
+    assert dict(build_adapter.options.env_map) == {"prod": "--release"}
+
+    deploy_adapter = registry.resolve(
+        "deploy", cfg.deploy.adapter, cfg.deploy.options, project_root=tmp_path
+    )
+    assert deploy_adapter.options.allow_same_bank is True
+    assert deploy_adapter.options.reboot_timeout_s == 45.5
+
+    api_suite = cfg.verify.suites["api"]
+    verify_adapter = registry.resolve(
+        "verify", api_suite.adapter, api_suite.options, project_root=tmp_path
+    )
+    assert verify_adapter.options.junit_xml is False
+    assert verify_adapter.options.default_args == ("-v", "-s")
+
+    report_renderer = registry.resolve(
+        "report", cfg.report.adapter, cfg.report.options
+    )
+    assert report_renderer.options.formats == ("json",)
+
+    # Numeric/boolean-looking string options from env still pass require_str cleanly.
+    env_on = {**env, "DEVFLOW_BUILD__OPTIONS__DEFAULT_PROFILE": "on"}
+    cfg_on = load_devflow_config(tmp_path, env=env_on)
+    build_on = registry.resolve(
+        "build", cfg_on.build.adapter, cfg_on.build.options, project_root=tmp_path
+    )
+    assert build_on.options.default_profile == "on"
+    assert type(build_on.options.default_profile) is str
+
+    # Invalid env option syntax raises ConfigError.
+    with pytest.raises(ConfigError):
+        bad_cfg = load_devflow_config(
+            tmp_path, env={"DEVFLOW_BUILD__OPTIONS__PORT": "not-a-port"}
+        )
+        registry.resolve(
+            "build", bad_cfg.build.adapter, bad_cfg.build.options, project_root=tmp_path
+        )
+
+    # Plain YAML string for port MUST still strictly raise ConfigError.
+    (tmp_path / "devflow.yaml").write_text(
+        """
+schema_version: 1
+build:
+  adapter: remote_ssh
+  enabled: true
+  options:
+    host: builder.example.invalid
+    port: "2222"
+    user: ci
+    remote_source_dir: /opt/fw
+""".lstrip(),
+        encoding="utf-8",
+    )
+    yaml_str_port_cfg = load_devflow_config(tmp_path, env={})
+    with pytest.raises(ConfigError, match="integer"):
+        registry.resolve(
+            "build",
+            yaml_str_port_cfg.build.adapter,
+            yaml_str_port_cfg.build.options,
+            project_root=tmp_path,
+        )

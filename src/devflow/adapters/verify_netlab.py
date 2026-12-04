@@ -102,19 +102,30 @@ def discover_netlab_artifacts(evidence_dir: Path) -> NetlabArtifacts:
     for json_path in sorted(evidence_dir.rglob("*.json")):
         if manifest_path is not None and json_path.resolve() == manifest_path.resolve():
             continue
+        is_scorecard_name = "scorecard" in json_path.name.lower()
         try:
             doc = json.loads(json_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            raise ExecutionError(
-                f"Invalid JSON artifact '{json_path}': {exc}"
-            ) from exc
-        if not isinstance(doc, dict):
+            if is_scorecard_name:
+                raise ExecutionError(
+                    f"Invalid Scorecard JSON artifact '{json_path}': {exc}"
+                ) from exc
             continue
-        if "test_id" in doc and "verdict" in doc:
+        if not isinstance(doc, dict):
+            if is_scorecard_name:
+                raise ExecutionError(
+                    f"Expected JSON object in Scorecard artifact '{json_path}'."
+                )
+            continue
+        if is_scorecard_name or ("test_id" in doc and "verdict" in doc):
             sv = doc.get("schema_version")
             if isinstance(sv, bool) or sv != 1:
                 raise ExecutionError(
                     f"Unsupported Scorecard schema_version in '{json_path}': {sv!r}"
+                )
+            if "test_id" not in doc or "verdict" not in doc:
+                raise ExecutionError(
+                    f"Malformed Scorecard artifact '{json_path}': missing 'test_id' or 'verdict'."
                 )
             scorecards.append((json_path, doc))
 
@@ -268,7 +279,7 @@ class NetlabVerifyAdapter:
         argv.extend(["dut", action])
         if use_host_net:
             argv.append("--host-net")
-        else:
+        elif effective_netns:
             argv.extend(["--netns", effective_netns])
         if is_dry:
             argv.append("--dry-run")

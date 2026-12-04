@@ -1323,3 +1323,79 @@ def test_application_layering_and_ascii_purity() -> None:
 
     assert report_adapter.read_text(encoding="utf-8").isascii()
     assert test_file.read_text(encoding="utf-8").isascii()
+
+
+def test_submit_stage_develop_blocks_when_latest_build_failed_even_after_start_stage(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_basic_config(tmp_path, deploy_enabled=False, deploy_adapter="noop")
+    store = FileStateStore(tmp_path / ".devflow")
+    registry = create_default_registry()
+    presenter, _, _ = _make_presenter()
+
+    wf = WorkflowService(cfg, store, presenter=presenter)
+    wf.create_run("Latest build gate check", run_id="WI-DEV-LATEST")
+
+    runner = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=(), returncode=0, stdout="build-1 ok\n"),
+            CommandResult(argv=(), returncode=2, stderr="compile failed"),
+        ]
+    )
+    exec_svc = ExecutionService(cfg, store, registry, runner=runner, presenter=presenter)
+
+    assert exec_svc.build().succeeded is True
+    with pytest.raises(ExecutionError):
+        exec_svc.build()
+    assert store.load_state("WI-DEV-LATEST").stages[Stage.DEVELOP].status == StageStatus.FAILED
+
+    # Even after start_stage(DEVELOP) resets status to IN_PROGRESS, latest build failed -> blocked!
+    wf.start_stage(Stage.DEVELOP)
+    assert store.load_state("WI-DEV-LATEST").stages[Stage.DEVELOP].status == StageStatus.IN_PROGRESS
+    with pytest.raises(GateBlockedError, match="build"):
+        wf.submit_stage(Stage.DEVELOP)
+
+
+def test_submit_stage_test_blocks_when_deploy_occurred_after_latest_passing_verify(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_basic_config(tmp_path, deploy_enabled=True, deploy_adapter="command")
+    store = FileStateStore(tmp_path / ".devflow")
+    registry = create_default_registry()
+    presenter, _, _ = _make_presenter()
+
+    wf = WorkflowService(cfg, store, presenter=presenter)
+    wf.create_run("Deploy invalidates verify check", run_id="WI-TEST-DEPLOY")
+
+    runner = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=(), returncode=0, stdout="build ok\n"),
+            CommandResult(argv=(), returncode=0, stdout="verify-1 ok\n"),
+            CommandResult(argv=(), returncode=1, stderr="flash failed"),
+            CommandResult(argv=(), returncode=0, stdout="deploy-2 ok\n"),
+            CommandResult(argv=(), returncode=0, stdout="verify-2 ok\n"),
+        ]
+    )
+    exec_svc = ExecutionService(cfg, store, registry, runner=runner, presenter=presenter)
+    image_path = str(tmp_path / "build" / "default" / "app.bin")
+
+    exec_svc.build()
+    exec_svc.verify()
+
+    # Case A: passing verify -> failing deploy -> start_stage(TEST) -> submit_stage(TEST) blocked!
+    with pytest.raises(ExecutionError):
+        exec_svc.deploy(image=image_path)
+    wf.start_stage(Stage.TEST)
+    with pytest.raises(GateBlockedError, match="deploy"):
+        wf.submit_stage(Stage.TEST)
+
+    # Case B: newer passing deploy without fresh verify -> start_stage(TEST) -> submit_stage(TEST) blocked!
+    exec_svc.deploy(image=image_path)
+    wf.start_stage(Stage.TEST)
+    with pytest.raises(GateBlockedError, match="deploy"):
+        wf.submit_stage(Stage.TEST)
+
+    # Fresh passing verify after deploy unblocks submit_stage(TEST).
+    exec_svc.verify()
+    submitted = wf.submit_stage(Stage.TEST)
+    assert submitted.stages[Stage.TEST].status == StageStatus.PASSED

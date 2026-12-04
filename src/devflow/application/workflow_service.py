@@ -257,14 +257,17 @@ class WorkflowService:
                     f"Cannot submit stage 'develop' from status '{record.status.value}' "
                     "without passing build evidence.",
                 )
-            has_passing_build = any(
-                ev.kind == "build" and dict(ev.metadata).get("succeeded", "True").lower() == "true"
-                for ev in record.evidences
+            latest_build = next(
+                (ev for ev in reversed(record.evidences) if ev.kind == "build"),
+                None,
             )
-            if not has_passing_build:
+            if (
+                latest_build is None
+                or dict(latest_build.metadata).get("succeeded", "True").lower() != "true"
+            ):
                 return (
                     None,
-                    "Cannot submit stage 'develop': no passing build evidence recorded.",
+                    "Cannot submit stage 'develop': latest build evidence is missing or did not succeed.",
                 )
             return (record.artifact_path, None)
 
@@ -277,14 +280,28 @@ class WorkflowService:
                     f"Cannot submit stage 'test' from status '{record.status.value}' "
                     "without passing verification evidence.",
                 )
-            has_passing_verify = any(
-                ev.kind == "verify" and dict(ev.metadata).get("passed", "True").lower() == "true"
-                for ev in record.evidences
-            )
-            if not has_passing_verify:
+            latest_verify = None
+            deploy_after_verify = False
+            for ev in reversed(record.evidences):
+                if ev.kind == "deploy":
+                    deploy_after_verify = True
+                    break
+                if ev.kind == "verify":
+                    latest_verify = ev
+                    break
+            if deploy_after_verify:
                 return (
                     None,
-                    "Cannot submit stage 'test': no passing verification evidence recorded.",
+                    "Cannot submit stage 'test': deploy occurred after the last verification; "
+                    "run verification again.",
+                )
+            if (
+                latest_verify is None
+                or dict(latest_verify.metadata).get("passed", "True").lower() != "true"
+            ):
+                return (
+                    None,
+                    "Cannot submit stage 'test': no current passing verification evidence recorded.",
                 )
             return (record.artifact_path, None)
 

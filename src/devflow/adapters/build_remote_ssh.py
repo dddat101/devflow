@@ -11,6 +11,7 @@ from typing import Any
 
 from devflow.adapters.build_command import (
     TriageReport,
+    format_extra_args,
     parse_triage_output,
     render_command_template,
     render_path_template,
@@ -341,6 +342,9 @@ class RemoteSshBuildAdapter:
             env_flag=env_flag,
             extra_args=extra_args,
         )
+        formatted_extra = format_extra_args(extra_args)
+        if "{extra_args}" not in opts.build_cmd_template and formatted_extra:
+            build_cmd = f"{build_cmd} {formatted_extra}"
         build_argv = self._wrap_remote_shell_argv(opts, build_cmd)
         build_res = ssh.run(build_argv, cwd=opts.remote_source_dir, check=True)
         total_duration += build_res.duration_s

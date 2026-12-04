@@ -283,7 +283,7 @@ def test_installed_netlab_dry_run_contract_when_available(tmp_path: Path) -> Non
             [
                 "dut:",
                 "  platform: ssh-generic",
-                "  host: 192.168.1.1",
+                "  host: 192.0.2.1",
                 "  user: tester",
                 "",
             ]
