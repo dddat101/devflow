@@ -395,7 +395,12 @@ class PytestVerifyAdapter:
         elif evidence_dir is not None and opts.artifact_args and not is_dry:
             evidence_dir.mkdir(parents=True, exist_ok=True)
 
-        argv.extend(render_artifact_args(opts.artifact_args, evidence_dir=evidence_dir))
+        effective_ev_dir = (
+            evidence_dir
+            if evidence_dir is not None
+            else (Path("<evidence_dir>") if is_dry else None)
+        )
+        argv.extend(render_artifact_args(opts.artifact_args, evidence_dir=effective_ev_dir))
         argv.extend(extra_tokens)
 
         effective_suite = suite.strip() or "pytest"

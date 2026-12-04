@@ -146,7 +146,13 @@ class CommandVerifyAdapter:
         if not template.strip():
             raise ConfigError(missing_msg)
 
-        if "{evidence_dir}" in template and evidence_dir is None:
+        active_runner, is_dry = select_build_runner(self.runner, dry_run=dry_run)
+        effective_ev_dir = (
+            evidence_dir
+            if evidence_dir is not None
+            else (Path("<evidence_dir>") if is_dry else None)
+        )
+        if "{evidence_dir}" in template and effective_ev_dir is None:
             raise ConfigError(
                 f"Template '{template}' references '{{evidence_dir}}', but no evidence_dir was provided."
             )
@@ -159,14 +165,13 @@ class CommandVerifyAdapter:
                 "suite": shlex.quote(effective_suite),
                 "scenario": shlex.quote(scenario.strip()) if scenario.strip() else "",
                 "extra_args": format_extra_args(extra_tokens),
-                "evidence_dir": shlex.quote(str(evidence_dir)) if evidence_dir is not None else "",
+                "evidence_dir": shlex.quote(str(effective_ev_dir)) if effective_ev_dir is not None else "",
             },
         )
         argv = split_rendered_command(rendered, label=f"{mode_label} command")
         if "{extra_args}" not in template and extra_tokens:
             argv = argv + extra_tokens
 
-        active_runner, is_dry = select_build_runner(self.runner, dry_run=dry_run)
         work_dir = resolve_project_path(root, opts.cwd)
 
         try:
