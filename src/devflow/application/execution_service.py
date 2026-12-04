@@ -532,12 +532,13 @@ class ExecutionService:
             stamp = utc_file_stamp()
             suite_slug = safe_segment(suite_name, fallback="suite")
             suite_ev_dir: Path | None = None
-            if (
-                resolved_run_id is not None
-                and not dry_run
-                and normalized_mode in {"scenario", "default"}
-            ):
-                suite_ev_dir = self._store.evidence_dir(resolved_run_id) / f"{suite_slug}_{stamp}"
+            if not dry_run and normalized_mode in {"scenario", "default"}:
+                if resolved_run_id is not None:
+                    suite_ev_dir = (
+                        self._store.evidence_dir(resolved_run_id) / f"{suite_slug}_{stamp}"
+                    )
+                else:
+                    suite_ev_dir = self._resolve_adhoc_evidence_root() / f"{suite_slug}_{stamp}"
 
             optional_kwargs = self._build_verify_kwargs(
                 adapter,
@@ -767,6 +768,16 @@ class ExecutionService:
                 options=self._config.verify.options,
             ))
         return None
+
+    def _resolve_adhoc_evidence_root(self) -> Path:
+        store_root = getattr(self._store, "root_dir", None)
+        if isinstance(store_root, Path):
+            return store_root / "adhoc"
+        raw_state = Path(self._config.workflow.state_dir)
+        state_root = (
+            raw_state if raw_state.is_absolute() else self._config.project_root / raw_state
+        )
+        return state_root / "adhoc"
 
     def _resolve_verify_targets(
         self,

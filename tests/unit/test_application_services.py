@@ -1399,3 +1399,60 @@ def test_submit_stage_test_blocks_when_deploy_occurred_after_latest_passing_veri
     exec_svc.verify()
     submitted = wf.submit_stage(Stage.TEST)
     assert submitted.stages[Stage.TEST].status == StageStatus.PASSED
+
+
+def test_adhoc_verify_with_artifact_args_allocates_adhoc_evidence_dir(
+    tmp_path: Path,
+) -> None:
+    api_dir = tmp_path / "api-validator"
+    (api_dir / "tests" / "api" / "service").mkdir(parents=True)
+    cfg = DevflowConfig(
+        schema_version=1,
+        project_root=tmp_path,
+        project=ProjectConfig(name="demo"),
+        workflow=WorkflowConfig(state_dir=".devflow"),
+        verify=VerifyConfig(
+            default_suite="api",
+            suites={
+                "api": AdapterSectionConfig(
+                    adapter="pytest",
+                    enabled=True,
+                    options={
+                        "cwd": str(api_dir),
+                        "pytest_bin": "pytest",
+                        "test_root": "tests/api",
+                        "default_args": ["-m", "api"],
+                        "junit_xml": True,
+                        "artifact_args": [
+                            "--html",
+                            "{evidence_dir}/api_report.html",
+                            "--pcap-dir",
+                            "{evidence_dir}/pcap",
+                        ],
+                    },
+                )
+            },
+        ),
+    )
+    store = FileStateStore(tmp_path / ".devflow")
+    registry = create_default_registry()
+    presenter, _, _ = _make_presenter()
+    runner = FakeCommandRunner(
+        responses=[CommandResult(argv=(), returncode=0, stdout="2 passed in 0.10s\n")]
+    )
+    exec_svc = ExecutionService(cfg, store, registry, runner=runner, presenter=presenter)
+
+    assert store.get_active_run_id() is None
+    outcome = exec_svc.verify(suite="api", scenario="tests/api/service/")
+    assert outcome.run_id is None
+    assert outcome.passed is True
+    assert len(outcome.artifact_dirs) == 1
+    adhoc_dir = Path(outcome.artifact_dirs[0])
+    assert adhoc_dir.parent == tmp_path / ".devflow" / "adhoc"
+    assert adhoc_dir.is_dir()
+    assert not (tmp_path / ".devflow" / "runs").exists()
+
+    argv = runner.calls[0].argv
+    assert f"--junitxml={adhoc_dir / 'junit.xml'}" in argv
+    assert str(adhoc_dir / "api_report.html") in argv
+    assert str(adhoc_dir / "pcap") in argv
