@@ -29,7 +29,7 @@ from devflow.adapters.registry import (
     require_str,
 )
 from devflow.domain.exceptions import CommandError, ConfigError, ConnectivityError
-from devflow.domain.models import BuildResult
+from devflow.domain.models import BuildResult, TriageFinding
 from devflow.infra.runner import DryRunRunner, LocalRunner, SshRunner
 from devflow.ports.runner import CommandRunner
 
@@ -275,6 +275,8 @@ class RemoteSshBuildAdapter:
         root: Path,
         opts: RemoteSshBuildOptions,
         remote_artifact_path: str,
+        *,
+        profile: str,
     ) -> Path:
         filename = Path(remote_artifact_path).name
         if opts.local_artifact_dir.strip():
@@ -282,7 +284,11 @@ class RemoteSshBuildAdapter:
             return dest_dir / filename
         if opts.local_artifact_template.strip():
             # Fallback when caller sets local_artifact_template instead of local_artifact_dir
-            return resolve_project_path(root, opts.local_artifact_template)
+            rendered_local = render_path_template(
+                opts.local_artifact_template,
+                profile=profile,
+            )
+            return resolve_project_path(root, rendered_local)
         return root / filename
 
     def build(
@@ -349,7 +355,9 @@ class RemoteSshBuildAdapter:
                 opts.remote_artifact_template,
                 profile=effective_profile,
             )
-            local_dest = self._resolve_scp_destination(root, opts, remote_art)
+            local_dest = self._resolve_scp_destination(
+                root, opts, remote_art, profile=effective_profile
+            )
             if not is_dry:
                 local_dest.parent.mkdir(parents=True, exist_ok=True)
             scp_argv: list[str] = [
@@ -398,7 +406,7 @@ class RemoteSshBuildAdapter:
             log_path=None,
         )
 
-    def triage(
+    def triage_report(
         self,
         project_root: Path | None = None,
         options: Mapping[str, Any] | None = None,
@@ -425,7 +433,7 @@ class RemoteSshBuildAdapter:
 
         if not opts.triage_cmd.strip():
             raise ConfigError(
-                "triage_cmd must be configured for RemoteSshBuildAdapter.triage()."
+                "triage_cmd must be configured for RemoteSshBuildAdapter.triage_report()."
             )
 
         active_runner, _ = select_build_runner(self.runner, dry_run=dry_run)
@@ -452,6 +460,22 @@ class RemoteSshBuildAdapter:
             command=triage_argv,
             source=self.name,
         )
+
+    def triage(
+        self,
+        project_root: Path | None = None,
+        options: Mapping[str, Any] | None = None,
+        *,
+        log_text: str | None = None,
+        dry_run: bool = False,
+    ) -> tuple[TriageFinding, ...]:
+        """Execute remote ``triage_cmd`` (or parse ``log_text``) into ``TriageFinding`` items."""
+        return self.triage_report(
+            project_root,
+            options,
+            log_text=log_text,
+            dry_run=dry_run,
+        ).findings
 
 
 __all__ = ["RemoteSshBuildAdapter", "RemoteSshBuildOptions"]

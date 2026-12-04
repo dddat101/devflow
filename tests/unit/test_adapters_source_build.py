@@ -275,21 +275,23 @@ def test_remote_ssh_build_adapter_runs_clean_build_verifies_local_mount_and_pars
     artifact.parent.mkdir(parents=True, exist_ok=True)
     artifact.write_bytes(b"FIRMWARE_IMAGE_BYTES")
 
+    triage_payload = CommandResult(
+        argv=("ssh",),
+        returncode=1,
+        stdout=(
+            "src/main.c:42:10: error: implicit declaration of function 'init_hw'\n"
+            "include/net.h:15: warning: unused parameter 'ctx'\n"
+            "error: image checksum section missing\n"
+            "all done\n"
+        ),
+        stderr="WARNING: deprecated profile flag\n",
+    )
     fake_runner = FakeCommandRunner(
         responses=[
             CommandResult(argv=("ssh",), returncode=0, stdout="cleaned\n"),
             CommandResult(argv=("ssh",), returncode=0, stdout="built ok\n"),
-            CommandResult(
-                argv=("ssh",),
-                returncode=1,
-                stdout=(
-                    "src/main.c:42:10: error: implicit declaration of function 'init_hw'\n"
-                    "include/net.h:15: warning: unused parameter 'ctx'\n"
-                    "error: image checksum section missing\n"
-                    "all done\n"
-                ),
-                stderr="WARNING: deprecated profile flag\n",
-            ),
+            triage_payload,
+            triage_payload,
         ]
     )
 
@@ -338,11 +340,15 @@ def test_remote_ssh_build_adapter_runs_clean_build_verifies_local_mount_and_pars
     assert "fw_build --cwd board-a BUILD_ENV=dev -j4 'TAG={env_flag}'" in remote_script
     assert remote_script.count("BUILD_ENV=dev") == 1
 
-    triage_res = adapter.triage()
+    triage_res = adapter.triage_report()
     assert isinstance(triage_res, TriageReport)
     assert "all done" in triage_res.raw_output
     assert "WARNING: deprecated profile flag" in triage_res.raw_output
     assert len(triage_res.findings) == 4
+
+    triage_findings = adapter.triage()
+    assert isinstance(triage_findings, tuple)
+    assert triage_findings == triage_res.findings
 
     f0, f1, f2, f3 = triage_res.findings
     assert f0.severity == "error"
@@ -401,6 +407,33 @@ def test_remote_ssh_build_adapter_scp_fetch_mode(tmp_path: Path) -> None:
     assert "-i" in scp_argv and scp_argv[scp_argv.index("-i") + 1] == "/tmp/id_scp"
     assert "ci@builder.example.invalid:/opt/fw-src/out/gateway-v1/firmware_update.img" in scp_argv
     assert str(fetched) in scp_argv
+
+    # Fallback to local_artifact_template renders {profile} when local_artifact_dir is omitted
+    fallback_dest = tmp_path / "artifacts" / "gateway-v2" / "custom.img"
+
+    def _fallback_handler(argv: tuple[str, ...]) -> CommandResult:
+        if argv[0] == "scp":
+            fallback_dest.parent.mkdir(parents=True, exist_ok=True)
+            fallback_dest.write_bytes(b"FALLBACK_SCP")
+        return CommandResult(argv=argv, returncode=0, stdout="ok\n")
+
+    fallback_runner = FakeCommandRunner(handler=_fallback_handler)
+    fallback_adapter = RemoteSshBuildAdapter(
+        {
+            "host": "builder.example.invalid",
+            "user": "ci",
+            "remote_source_dir": "/opt/fw-src",
+            "build_cmd_template": "fw_build {profile}",
+            "fetch_mode": "scp",
+            "remote_artifact_template": "/opt/fw-src/out/{profile}/firmware_update.img",
+            "local_artifact_template": "artifacts/{profile}/custom.img",
+        },
+        runner=fallback_runner,
+        project_root=tmp_path,
+    )
+    fallback_res = fallback_adapter.build(profile="gateway-v2")
+    assert fallback_res.artifacts == (str(fallback_dest),)
+    assert str(fallback_dest) in fallback_runner.calls[1].argv
 
 
 def test_remote_ssh_build_adapter_raises_connectivity_error_on_ssh_255(tmp_path: Path) -> None:
@@ -503,12 +536,18 @@ def test_command_build_adapter_build_and_triage(tmp_path: Path) -> None:
         adapter.build(env_name="staging")
 
     findings_from_file = adapter.triage()
+    assert isinstance(findings_from_file, tuple)
     assert len(findings_from_file) == 2
     assert findings_from_file[0].path == "src/core.c"
     assert findings_from_file[0].line == 9
     assert findings_from_file[0].severity == "error"
     assert findings_from_file[1].severity == "warning" or findings_from_file[1].severity == "info"
     assert "buffer nearly full" in findings_from_file[1].title
+
+    report_from_file = adapter.triage_report()
+    assert isinstance(report_from_file, TriageReport)
+    assert report_from_file.findings == findings_from_file
+    assert "CUSTOM_ALERT: buffer nearly full" in report_from_file.raw_output
 
     direct_findings = parse_triage_output(
         "\x1b[31merror:\x1b[0m failed step\nwarning: low memory\n",
