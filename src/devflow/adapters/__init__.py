@@ -23,6 +23,10 @@ from devflow.adapters.deploy_noop import (
     NoopDeployOptions,
 )
 from devflow.adapters.registry import AdapterRegistry, create_default_registry
+from devflow.adapters.report_standard import (
+    StandardReportOptions,
+    StandardReportRenderer,
+)
 from devflow.adapters.source_git import (
     GitSourceAdapter,
     GitSourceOptions,
@@ -65,6 +69,8 @@ __all__ = [
     "PytestVerifyOptions",
     "RemoteSshBuildAdapter",
     "RemoteSshBuildOptions",
+    "StandardReportOptions",
+    "StandardReportRenderer",
     "TriageReport",
     "create_default_registry",
     "discover_netlab_artifacts",

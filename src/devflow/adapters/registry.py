@@ -239,6 +239,7 @@ def create_default_registry() -> AdapterRegistry:
     from devflow.adapters.deploy_command import CommandDeployAdapter
     from devflow.adapters.deploy_netlab_dut import NetlabDutDeployAdapter
     from devflow.adapters.deploy_noop import NoopDeployAdapter
+    from devflow.adapters.report_standard import StandardReportRenderer
     from devflow.adapters.source_git import GitSourceAdapter
     from devflow.adapters.verify_command import CommandVerifyAdapter
     from devflow.adapters.verify_netlab import NetlabVerifyAdapter
@@ -254,6 +255,8 @@ def create_default_registry() -> AdapterRegistry:
     registry.register("verify", "command", CommandVerifyAdapter)
     registry.register("verify", "pytest", PytestVerifyAdapter)
     registry.register("verify", "netlab", NetlabVerifyAdapter)
+    registry.register("report", "standard", StandardReportRenderer)
+    registry.register("report", "markdown", StandardReportRenderer)
     return registry
 
 
