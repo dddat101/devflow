@@ -30,6 +30,7 @@ from devflow.domain.models import (
     BuildResult,
     DeployResult,
     EvidenceRef,
+    GitCommandResult,
     SourceStatus,
     StageRecord,
     TriageFinding,
@@ -72,6 +73,25 @@ class StatusOutcome:
             "dut_probe": self.dut_probe.to_dict() if self.dut_probe is not None else None,
             "probe_error": self.probe_error,
             "evidence_path": self.evidence_path,
+            "dry_run": self.dry_run,
+        }
+
+
+@dataclass(frozen=True)
+class GitOutcome:
+    """Result of ``ExecutionService.git``."""
+
+    result: GitCommandResult
+    dry_run: bool = False
+
+    @property
+    def succeeded(self) -> bool:
+        return self.result.succeeded
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "result": self.result.to_dict(),
+            "succeeded": self.succeeded,
             "dry_run": self.dry_run,
         }
 
@@ -327,6 +347,47 @@ class ExecutionService:
             evidence_path=evidence_path,
             dry_run=dry_run,
         )
+
+    def git(
+        self,
+        git_args: Sequence[str],
+        *,
+        target: str = "auto",
+        allow_destructive: bool = False,
+        dry_run: bool = False,
+    ) -> GitOutcome:
+        """Execute a git command via the configured source adapter (remote SSH or local)."""
+        if not self._config.source.enabled:
+            raise ConfigError("Source adapter is disabled in configuration.")
+
+        source_adapter = self._registry.resolve(
+            "source",
+            self._config.source.adapter,
+            self._config.source.options,
+            runner=self._runner,
+            project_root=self._config.project_root,
+        )
+        run_git_fn = getattr(source_adapter, "run_git", None)
+        if not callable(run_git_fn):
+            raise ConfigError(
+                f"Source adapter '{self._config.source.adapter}' does not support git command execution."
+            )
+
+        self._presenter.step(f"Running git command ({self._config.source.adapter}, target={target})")
+        with self._presenter.live_status("Executing git command..."):
+            git_result = invoke_with_supported_kwargs(
+                run_git_fn,
+                tuple(str(arg) for arg in git_args),
+                self._config.project_root,
+                self._config.source.options,
+                optional_kwargs={
+                    "target": target,
+                    "allow_destructive": allow_destructive,
+                    "dry_run": dry_run,
+                },
+            )
+
+        return GitOutcome(result=git_result, dry_run=dry_run)
 
     def build(
         self,
@@ -1209,6 +1270,7 @@ __all__ = [
     "BuildOutcome",
     "DeployOutcome",
     "ExecutionService",
+    "GitOutcome",
     "PipelineOutcome",
     "StatusOutcome",
     "VerifyOutcome",

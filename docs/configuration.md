@@ -58,7 +58,8 @@ build:
 ### `source`: `git`
 
 - `repo_path` (str, default `"."`): Local git repository path (supports sibling paths like `"../firmware-repo"`).
-- `remote_host` (str, optional): Remote SSH host for workspace inspection.
+- `prefer_remote` (bool, default `false`): When `true` (requires `remote_host` and `remote_repo_path`), `devflow status` and `devflow git` execute directly on the remote host via SSH instead of running `git` against the local `repo_path` (ideal when `repo_path` is a slow SMB/CIFS or NFS mount). Override per invocation with `devflow git --local -- ...` or `devflow git --remote -- ...`.
+- `remote_host` (str, optional): Remote SSH host for workspace inspection and `devflow git`.
 - `remote_port` (int, default `22`): Remote SSH port (`1..65535`).
 - `remote_user` (str, optional): Remote SSH username.
 - `remote_key_path` (str, optional): SSH identity file path.

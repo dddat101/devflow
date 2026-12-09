@@ -286,6 +286,14 @@ def _build_schema_catalog() -> dict[str, Any]:
                 "summary": "Inspect workspace source status, run state, and optional DUT probe.",
                 "options": ["--netns", "--host-net"],
             },
+            "git": {
+                "summary": (
+                    "Execute a git command against the configured source repository "
+                    "(remote SSH when prefer_remote=true or --remote is passed, otherwise local)."
+                ),
+                "args": ["-- <git_args...>"],
+                "options": ["--remote", "--local", "--allow-destructive"],
+            },
             "build": {
                 "summary": "Execute configured build adapter and record build/triage evidence.",
                 "options": ["--profile", "--clean", "--env", "--triage", "--extra"],
@@ -574,6 +582,43 @@ def _build_parser() -> _DevflowArgumentParser:
         help="Inspect source workspace, active run state, and optional DUT probe.",
     )
     _add_netns_flags(p_status)
+
+    p_git = sub.add_parser(
+        "git",
+        parents=[global_parent],
+        help="Run a git command on the configured source repository (remote SSH or local).",
+    )
+    git_target_grp = p_git.add_mutually_exclusive_group()
+    git_target_grp.add_argument(
+        "--remote",
+        dest="git_remote",
+        action="store_true",
+        default=False,
+        help="Force execution on the remote SSH repository.",
+    )
+    git_target_grp.add_argument(
+        "--local",
+        dest="git_local",
+        action="store_true",
+        default=False,
+        help="Force execution on the local repository path.",
+    )
+    p_git.add_argument(
+        "--allow-destructive",
+        dest="allow_destructive",
+        action="store_true",
+        default=False,
+        help=(
+            "Allow potentially destructive git commands (reset --hard, checkout --, "
+            "restore, clean -f, push --force, commit --amend, branch -D, rebase)."
+        ),
+    )
+    p_git.add_argument(
+        "git_args",
+        nargs=argparse.REMAINDER,
+        metavar="GIT_ARGS",
+        help="Git subcommand and arguments (use '--' before git flags, e.g. devflow git -- status -s).",
+    )
 
     p_build = sub.add_parser(
         "build",
@@ -888,6 +933,34 @@ def _handle_execution(
         )
         exit_code = int(ExitCode.SUCCESS)
         data = outcome.to_dict()
+    elif cmd_label == "git":
+        raw_git_args = list(getattr(args, "git_args", []) or [])
+        if raw_git_args and raw_git_args[0] == "--":
+            raw_git_args = raw_git_args[1:]
+        if not raw_git_args:
+            raise _CliUsageError(
+                "Missing git command arguments. Example: devflow git -- status -s"
+            )
+        git_target = "remote" if args.git_remote else ("local" if args.git_local else "auto")
+        g_out = execution.git(
+            raw_git_args,
+            target=git_target,
+            allow_destructive=bool(args.allow_destructive),
+            dry_run=dry_run,
+        )
+        ok = g_out.succeeded
+        exit_code = int(ExitCode.SUCCESS) if ok else int(ExitCode.EXECUTION_ERROR)
+        if not ok:
+            msg = (
+                g_out.result.stderr.strip()
+                or f"git command exited with code {g_out.result.returncode}"
+            )
+            error_payload = {
+                "kind": "execution",
+                "message": msg,
+                "returncode": g_out.result.returncode,
+            }
+        data = g_out.to_dict()
     elif cmd_label == "build":
         b_out = execution.build(
             run_id=args.run,

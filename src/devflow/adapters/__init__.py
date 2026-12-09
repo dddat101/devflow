@@ -31,6 +31,7 @@ from devflow.adapters.source_git import (
     GitSourceAdapter,
     GitSourceOptions,
     GitSourceSnapshot,
+    find_destructive_git_reason,
 )
 from devflow.adapters.verify_command import (
     CommandVerifyAdapter,
@@ -74,5 +75,6 @@ __all__ = [
     "TriageReport",
     "create_default_registry",
     "discover_netlab_artifacts",
+    "find_destructive_git_reason",
     "parse_triage_output",
 ]

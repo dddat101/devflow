@@ -27,7 +27,7 @@ application (WorkflowService, ExecutionService, ReportService)
 ### Layer Responsibilities
 
 - **domain (`src/devflow/domain/`)**:
-  - `models.py`: Immutable frozen dataclasses (`WorkItemState`, `StageRecord`, `EvidenceRef`, `ApprovalRecord`, `GateOverrideRecord`, `SourceStatus`, `TriageFinding`, `BuildResult`, `DeployResult`, `VerifyResult`, `AcceptanceReport`) with deterministic `schema_version: 1` serialization.
+  - `models.py`: Immutable frozen dataclasses (`WorkItemState`, `StageRecord`, `EvidenceRef`, `ApprovalRecord`, `GateOverrideRecord`, `SourceStatus`, `GitCommandResult`, `TriageFinding`, `BuildResult`, `DeployResult`, `VerifyResult`, `AcceptanceReport`) with deterministic `schema_version: 1` serialization.
   - `stages.py`: `Stage` (`analyze`, `plan`, `develop`, `test`, `report`), `StageStatus` (`pending`, `in_progress`, `awaiting_approval`, `approved`, `passed`, `failed`, `stale`, `skipped`), and pure `StagePolicy` transitions.
   - `exceptions.py`: `DevflowError` hierarchy mapped to `ExitCode` (`0..4`).
 - **ports (`src/devflow/ports/`)**:
@@ -42,7 +42,7 @@ application (WorkflowService, ExecutionService, ReportService)
   - Built-in implementations for source, build, deploy, verify, and report rendering.
 - **application (`src/devflow/application/`)**:
   - `WorkflowService`: work-item run management and formal stage transitions.
-  - `ExecutionService`: independent `status`, `build`, `deploy`, `verify`, and `pipeline` orchestration with automatic evidence recording.
+  - `ExecutionService`: independent `status`, `git`, `build`, `deploy`, `verify`, and `pipeline` orchestration with automatic evidence recording.
   - `ReportService`: gate validation, evidence aggregation, and Markdown/JSON report rendering.
 - **presentation & cli (`src/devflow/presentation/`, `src/devflow/cli/`)**:
   - `TerminalPresenter` (stdlib-only, conditional ANSI color on TTY) and `JsonPresenter` (single-object JSON on `stdout`).
@@ -73,7 +73,7 @@ Work items are stored under `<project_root>/<workflow.state_dir>/` (default `.de
 
 ### Independent Execution vs. Formal Gates
 
-- **Execution commands never block:** `status`, `build`, `deploy` (`upgrade`), `verify`, and `pipeline` execute freely whether or not an active run exists or upstream stages are approved.
+- **Execution commands never block:** `status`, `git`, `build`, `deploy` (`upgrade`), `verify`, and `pipeline` execute freely whether or not an active run exists or upstream stages are approved.
 - **Automatic evidence capture:** When an active run exists (or `--run <id>` is specified) and `--dry-run` is not set, execution commands persist JSON evidence under `evidence/` and update `develop` (for `build`) or `test` (for `deploy`/`verify`). Diagnostic modes `verify --probe` and `verify --stats` record evidence without altering `test` pass/fail status.
 - **Formal checkpoints:**
   - `stage submit <stage>` verifies stage artifacts (`01_requirements.md` / `02_plan.md` non-empty, or passing build/verify evidence) and transitions to `awaiting_approval` if `<stage>` is in `workflow.require_approval`, or `passed` otherwise.

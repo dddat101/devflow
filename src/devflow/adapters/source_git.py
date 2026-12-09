@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,17 +10,19 @@ from typing import Any
 from devflow.adapters.registry import (
     ensure_options_mapping,
     reject_unknown_keys,
+    require_bool,
     require_port,
     require_str,
 )
 from devflow.domain.exceptions import CommandError, ConfigError, ConnectivityError
-from devflow.domain.models import SourceStatus, TriageFinding
+from devflow.domain.models import GitCommandResult, SourceStatus, TriageFinding
 from devflow.infra.runner import DryRunRunner, LocalRunner, SshRunner
 from devflow.ports.runner import CommandRunner
 
 _ALLOWED_GIT_OPTIONS: frozenset[str] = frozenset(
     {
         "repo_path",
+        "prefer_remote",
         "remote_host",
         "remote_port",
         "remote_user",
@@ -31,6 +33,19 @@ _ALLOWED_GIT_OPTIONS: frozenset[str] = frozenset(
 )
 
 _FORBIDDEN_GLOB_CHARS: frozenset[str] = frozenset({";", "&", "|", "`", "$", "\n", "\r", ">", "<"})
+_VALID_GIT_TARGETS: frozenset[str] = frozenset({"auto", "local", "remote"})
+_GIT_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--exec-path",
+        "--config-env",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -38,6 +53,7 @@ class GitSourceOptions:
     """Validated options for ``GitSourceAdapter``."""
 
     repo_path: str = "."
+    prefer_remote: bool = False
     remote_host: str = ""
     remote_port: int = 22
     remote_user: str = ""
@@ -54,6 +70,7 @@ class GitSourceSnapshot:
     branch: str
     last_commit: str
     dirty_count: int
+    source_mode: str = "local"
     remote_online: bool | None = None
     remote_dirty_count: int | None = None
     latest_remote_log: str = ""
@@ -65,10 +82,98 @@ class GitSourceSnapshot:
             "branch": self.branch,
             "last_commit": self.last_commit,
             "dirty_count": self.dirty_count,
+            "source_mode": self.source_mode,
             "remote_online": self.remote_online,
             "remote_dirty_count": self.remote_dirty_count,
             "latest_remote_log": self.latest_remote_log,
         }
+
+
+def _has_short_flag(tokens: Sequence[str], flag_char: str) -> bool:
+    for token in tokens:
+        if token.startswith("-") and not token.startswith("--") and len(token) > 1:
+            if flag_char in token[1:]:
+                return True
+    return False
+
+
+def find_destructive_git_reason(git_args: Sequence[str]) -> str | None:
+    """Return a human-readable reason if ``git_args`` invokes a destructive operation."""
+    idx = 0
+    total = len(git_args)
+    while idx < total:
+        token = git_args[idx]
+        if token == "--":
+            return None
+        if token.startswith("-"):
+            if token in _GIT_GLOBAL_VALUE_FLAGS:
+                idx += 2
+            else:
+                idx += 1
+            continue
+        break
+
+    if idx >= total:
+        return None
+
+    subcmd = git_args[idx].strip().lower()
+    sub_args = list(git_args[idx + 1 :])
+    if "--" in sub_args:
+        dd_idx = sub_args.index("--")
+        before_dd = sub_args[:dd_idx]
+        has_dd = True
+    else:
+        before_dd = sub_args
+        has_dd = False
+
+    if subcmd == "reset":
+        if "--hard" in before_dd:
+            return "git reset --hard"
+        if "--merge" in before_dd:
+            return "git reset --merge"
+    elif subcmd == "checkout":
+        if has_dd:
+            return "git checkout -- <path>"
+        if "--force" in before_dd or _has_short_flag(before_dd, "f"):
+            return "git checkout --force"
+    elif subcmd == "restore":
+        has_staged = "--staged" in before_dd or _has_short_flag(before_dd, "S")
+        has_worktree = "--worktree" in before_dd or _has_short_flag(before_dd, "W")
+        if has_worktree or not has_staged:
+            return "git restore (worktree discard)"
+    elif subcmd == "clean":
+        is_dry = "--dry-run" in before_dd or _has_short_flag(before_dd, "n")
+        has_force = "--force" in before_dd or _has_short_flag(before_dd, "f")
+        if has_force and not is_dry:
+            return "git clean --force"
+    elif subcmd == "push":
+        if (
+            any(
+                token in {"--force", "--force-with-lease", "--force-if-includes"}
+                or token.startswith("--force-with-lease=")
+                for token in before_dd
+            )
+            or _has_short_flag(before_dd, "f")
+        ):
+            return "git push --force"
+        if any(not token.startswith("-") and token.startswith("+") for token in before_dd):
+            return "git push +<refspec> (force refspec)"
+    elif subcmd == "commit":
+        if "--amend" in before_dd:
+            return "git commit --amend"
+    elif subcmd == "branch":
+        if _has_short_flag(before_dd, "D"):
+            return "git branch -D"
+    elif subcmd == "rebase":
+        return "git rebase"
+    elif subcmd in {"filter-branch", "filter-repo"}:
+        return f"git {subcmd}"
+    elif subcmd == "stash":
+        positional = [token for token in before_dd if not token.startswith("-")]
+        if positional and positional[0] in {"drop", "clear"}:
+            return f"git stash {positional[0]}"
+
+    return None
 
 
 def _count_nonempty_lines(text: str) -> int:
@@ -120,6 +225,10 @@ class GitSourceAdapter:
             field="source.git.options.repo_path",
             allow_empty=False,
         )
+        prefer_remote = require_bool(
+            data.get("prefer_remote", False),
+            field="source.git.options.prefer_remote",
+        )
         remote_host = require_str(
             data.get("remote_host", ""),
             field="source.git.options.remote_host",
@@ -155,9 +264,15 @@ class GitSourceAdapter:
             raise ConfigError(
                 "Invalid characters in 'source.git.options.remote_log_glob'."
             )
+        if prefer_remote and (not remote_host or not remote_repo_path):
+            raise ConfigError(
+                "'source.git.options.prefer_remote=true' requires both "
+                "'remote_host' and 'remote_repo_path'."
+            )
 
         return GitSourceOptions(
             repo_path=repo_path,
+            prefer_remote=prefer_remote,
             remote_host=remote_host,
             remote_port=remote_port,
             remote_user=remote_user,
@@ -181,16 +296,40 @@ class GitSourceAdapter:
             return raw_path
         return (project_root / raw_path).resolve()
 
-    def _get_ssh_runner(self, opts: GitSourceOptions) -> CommandRunner:
-        if self._ssh_runner is not None:
+    def _get_ssh_runner(
+        self,
+        opts: GitSourceOptions,
+        *,
+        inner: CommandRunner | None = None,
+    ) -> CommandRunner:
+        if self._ssh_runner is not None and inner is None:
             return self._ssh_runner
         return SshRunner(
             opts.remote_host,
             user=opts.remote_user or None,
             port=opts.remote_port,
             identity_file=opts.remote_key_path or None,
-            inner=self.runner,
+            inner=inner if inner is not None else self.runner,
         )
+
+    def _inspect_latest_remote_log(
+        self,
+        ssh: CommandRunner,
+        opts: GitSourceOptions,
+    ) -> tuple[str, bool]:
+        if not opts.remote_log_glob:
+            return "", True
+        try:
+            log_res = ssh.run(
+                ["sh", "-c", f"ls -lt {opts.remote_log_glob} | head -n 1"],
+                cwd=opts.remote_repo_path or None,
+                check=True,
+            )
+            return _parse_latest_log_line(log_res.stdout), True
+        except ConnectivityError:
+            return "", False
+        except CommandError:
+            return "", True
 
     def inspect_details(
         self,
@@ -200,68 +339,95 @@ class GitSourceAdapter:
         """Inspect local git repository and optional remote SSH workspace."""
         root = Path(project_root) if project_root is not None else self._project_root
         opts = self._resolve_options(options)
-        repo_dir = self._resolve_repo_dir(root, opts)
         is_dry = isinstance(self.runner, DryRunRunner)
 
-        branch_res = self.runner.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=repo_dir,
-            check=True,
-        )
-        branch = branch_res.stdout.strip()
-
-        commit_res = self.runner.run(
-            ["git", "log", "-1", "--oneline"],
-            cwd=repo_dir,
-            check=True,
-        )
-        last_commit = commit_res.stdout.strip()
-
-        status_res = self.runner.run(
-            ["git", "status", "-s", "-uno"],
-            cwd=repo_dir,
-            check=True,
-        )
-        dirty_count = _count_nonempty_lines(status_res.stdout)
-
-        remote_online: bool | None = None
-        remote_dirty_count: int | None = None
-        latest_remote_log = ""
-
-        if opts.remote_host:
+        if opts.prefer_remote:
+            if not opts.remote_host or not opts.remote_repo_path:
+                raise ConfigError(
+                    "'source.git.options.prefer_remote=true' requires both "
+                    "'remote_host' and 'remote_repo_path'."
+                )
             ssh = self._get_ssh_runner(opts)
-            try:
-                probe_res = ssh.run(["echo", "OK"], check=True)
-                remote_online = is_dry or ("OK" in probe_res.stdout)
-            except (ConnectivityError, CommandError):
-                remote_online = False
+            branch_res = ssh.run(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                cwd=opts.remote_repo_path,
+                check=True,
+            )
+            branch = branch_res.stdout.strip()
 
-            if remote_online:
-                if opts.remote_repo_path:
-                    try:
-                        remote_status_res = ssh.run(
-                            ["git", "status", "-s", "-uno"],
-                            cwd=opts.remote_repo_path,
-                            check=True,
-                        )
-                        remote_dirty_count = _count_nonempty_lines(remote_status_res.stdout)
-                    except ConnectivityError:
-                        remote_online = False
-                    except CommandError:
-                        remote_dirty_count = None
+            commit_res = ssh.run(
+                ["git", "log", "-1", "--oneline"],
+                cwd=opts.remote_repo_path,
+                check=True,
+            )
+            last_commit = commit_res.stdout.strip()
 
-                if remote_online and opts.remote_log_glob:
-                    try:
-                        log_res = ssh.run(
-                            ["sh", "-c", f"ls -lt {opts.remote_log_glob} | head -n 1"],
-                            cwd=opts.remote_repo_path or None,
-                            check=True,
-                        )
-                        latest_remote_log = _parse_latest_log_line(log_res.stdout)
-                    except ConnectivityError:
-                        remote_online = False
-                    except CommandError:
-                        latest_remote_log = ""
+            status_res = ssh.run(
+                ["git", "status", "-s", "-uno"],
+                cwd=opts.remote_repo_path,
+                check=True,
+            )
+            dirty_count = _count_nonempty_lines(status_res.stdout)
+            remote_dirty_count: int | None = dirty_count
+            latest_remote_log, remote_ok = self._inspect_latest_remote_log(ssh, opts)
+            remote_online: bool | None = True if remote_ok else False
+            status_path = f"{opts.remote_host}:{opts.remote_repo_path}"
+            source_mode = "remote"
+        else:
+            repo_dir = self._resolve_repo_dir(root, opts)
+            branch_res = self.runner.run(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                cwd=repo_dir,
+                check=True,
+            )
+            branch = branch_res.stdout.strip()
+
+            commit_res = self.runner.run(
+                ["git", "log", "-1", "--oneline"],
+                cwd=repo_dir,
+                check=True,
+            )
+            last_commit = commit_res.stdout.strip()
+
+            status_res = self.runner.run(
+                ["git", "status", "-s", "-uno"],
+                cwd=repo_dir,
+                check=True,
+            )
+            dirty_count = _count_nonempty_lines(status_res.stdout)
+
+            remote_online = None
+            remote_dirty_count = None
+            latest_remote_log = ""
+            status_path = str(repo_dir)
+            source_mode = "local"
+
+            if opts.remote_host:
+                ssh = self._get_ssh_runner(opts)
+                try:
+                    probe_res = ssh.run(["echo", "OK"], check=True)
+                    remote_online = is_dry or ("OK" in probe_res.stdout)
+                except (ConnectivityError, CommandError):
+                    remote_online = False
+
+                if remote_online:
+                    if opts.remote_repo_path:
+                        try:
+                            remote_status_res = ssh.run(
+                                ["git", "status", "-s", "-uno"],
+                                cwd=opts.remote_repo_path,
+                                check=True,
+                            )
+                            remote_dirty_count = _count_nonempty_lines(remote_status_res.stdout)
+                        except ConnectivityError:
+                            remote_online = False
+                        except CommandError:
+                            remote_dirty_count = None
+
+                    if remote_online and opts.remote_log_glob:
+                        latest_remote_log, log_online = self._inspect_latest_remote_log(ssh, opts)
+                        if not log_online:
+                            remote_online = False
 
         head_sha = last_commit.split()[0] if last_commit else ""
         summary_parts = [
@@ -269,6 +435,8 @@ class GitSourceAdapter:
             f"last_commit={last_commit or 'none'}",
             f"dirty_count={dirty_count}",
         ]
+        if source_mode == "remote":
+            summary_parts.append("mode=remote_ssh")
         if remote_online is not None:
             summary_parts.append(f"remote_online={remote_online}")
         if remote_dirty_count is not None:
@@ -278,7 +446,7 @@ class GitSourceAdapter:
 
         status = SourceStatus(
             name=self.name,
-            path=str(repo_dir),
+            path=status_path,
             branch=branch,
             head_sha=head_sha,
             dirty=dirty_count > 0,
@@ -289,9 +457,96 @@ class GitSourceAdapter:
             branch=branch,
             last_commit=last_commit,
             dirty_count=dirty_count,
+            source_mode=source_mode,
             remote_online=remote_online,
             remote_dirty_count=remote_dirty_count,
             latest_remote_log=latest_remote_log,
+        )
+
+    def run_git(
+        self,
+        git_args: Sequence[str],
+        project_root: Path | None = None,
+        options: Mapping[str, Any] | GitSourceOptions | None = None,
+        *,
+        target: str = "auto",
+        allow_destructive: bool = False,
+        dry_run: bool = False,
+    ) -> GitCommandResult:
+        """Execute a git command on the remote SSH repository or local ``repo_path``."""
+        args_tuple = tuple(str(arg) for arg in git_args)
+        if not args_tuple:
+            raise ConfigError("Git command arguments must not be empty.")
+
+        normalized_target = target.strip().lower() if isinstance(target, str) else ""
+        if normalized_target not in _VALID_GIT_TARGETS:
+            raise ConfigError(
+                f"Invalid git target {target!r}; expected one of {sorted(_VALID_GIT_TARGETS)}."
+            )
+
+        if not allow_destructive:
+            destructive_reason = find_destructive_git_reason(args_tuple)
+            if destructive_reason is not None:
+                raise ConfigError(
+                    f"Refusing potentially destructive git command ({destructive_reason}). "
+                    "Pass --allow-destructive only when explicitly requested."
+                )
+
+        root = Path(project_root) if project_root is not None else self._project_root
+        opts = self._resolve_options(options)
+
+        if normalized_target == "remote":
+            use_remote = True
+        elif normalized_target == "local":
+            use_remote = False
+        else:
+            use_remote = opts.prefer_remote
+
+        git_argv = ("git", *args_tuple)
+        active_runner: CommandRunner = self.runner
+        if dry_run and not isinstance(active_runner, DryRunRunner):
+            active_runner = DryRunRunner(inner=active_runner)
+
+        if use_remote:
+            if not opts.remote_host or not opts.remote_repo_path:
+                raise ConfigError(
+                    "Remote git execution requires both 'source.git.options.remote_host' "
+                    "and 'source.git.options.remote_repo_path'."
+                )
+            inner_override = active_runner if active_runner is not self.runner else None
+            ssh = self._get_ssh_runner(opts, inner=inner_override)
+            res = ssh.run(git_argv, cwd=opts.remote_repo_path, check=False)
+            if res.returncode == 255:
+                detail = res.stderr.strip() or f"SSH connection failed for {opts.remote_host}"
+                raise ConnectivityError(detail)
+            return GitCommandResult(
+                command=res.argv or git_argv,
+                args=args_tuple,
+                target="remote",
+                host=opts.remote_host,
+                cwd=opts.remote_repo_path,
+                remote=True,
+                returncode=res.returncode,
+                succeeded=res.returncode == 0,
+                stdout=res.stdout,
+                stderr=res.stderr,
+                duration_seconds=res.duration_s,
+            )
+
+        repo_dir = self._resolve_repo_dir(root, opts)
+        res = active_runner.run(git_argv, cwd=repo_dir, check=False)
+        return GitCommandResult(
+            command=res.argv or git_argv,
+            args=args_tuple,
+            target="local",
+            host="",
+            cwd=str(repo_dir),
+            remote=False,
+            returncode=res.returncode,
+            succeeded=res.returncode == 0,
+            stdout=res.stdout,
+            stderr=res.stderr,
+            duration_seconds=res.duration_s,
         )
 
     def inspect_status(
@@ -310,7 +565,7 @@ class GitSourceAdapter:
         """Collect structured triage warnings from local/remote git workspace state."""
         details = self.inspect_details(project_root, options)
         findings: list[TriageFinding] = []
-        if details.dirty_count > 0:
+        if details.source_mode == "local" and details.dirty_count > 0:
             findings.append(
                 TriageFinding(
                     source=self.name,
@@ -341,4 +596,9 @@ class GitSourceAdapter:
         return tuple(findings)
 
 
-__all__ = ["GitSourceAdapter", "GitSourceOptions", "GitSourceSnapshot"]
+__all__ = [
+    "GitSourceAdapter",
+    "GitSourceOptions",
+    "GitSourceSnapshot",
+    "find_destructive_git_reason",
+]

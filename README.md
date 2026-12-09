@@ -7,7 +7,7 @@ Standalone, deterministic, vendor-neutral 5-stage development workflow toolkit f
 ## Key Features
 
 - **5-stage SDLC tracking:** Manages `analyze -> plan -> develop -> test -> report` with per-work-item run directories, stage documents, evidence JSONs, and Markdown/JSON acceptance reports.
-- **Independent, non-blocking execution:** Run `status`, `build`, `deploy`, `verify`, or `pipeline` at any time without blocking on upstream approvals; active runs capture evidence automatically.
+- **Independent, non-blocking execution:** Run `status`, `git`, `build`, `deploy`, `verify`, or `pipeline` at any time without blocking on upstream approvals; active runs capture evidence automatically.
 - **Formal checkpoints & `STALE` invalidation:** Enforce human approvals on configured stages (`require_approval: ["analyze", "plan"]`), reject back to `in_progress`, and automatically mark downstream stages `stale` when requirements change or a newer build/deploy lands.
 - **Composable multi-repo workflows:** Combine local or remote SSH builds, `netlab` DUT upgrades and network-lab scenarios, and external `pytest` API test suites under one project config.
 - **Human-first & AI-ready:** Stdlib-only conditional-ANSI terminal output for humans; single-object JSON output, semantic exit codes (`0..4`), and `devflow schema --json` for AI agents.
@@ -82,6 +82,10 @@ devflow run create "Release candidate validation" --id FW-2026-01
 
 # Preview full pipeline (status -> build -> deploy -> default verify suite)
 devflow pipeline --dry-run --json
+
+# Run git commands on the configured source repo (uses remote SSH when prefer_remote=true)
+devflow git --json -- status -s
+devflow git --json -- log -n 5 --oneline
 
 # Probe target DUT via netlab
 devflow verify --suite netlab --probe --dry-run --json

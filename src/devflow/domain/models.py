@@ -300,6 +300,55 @@ class SourceStatus:
 
 
 @dataclass(frozen=True)
+class GitCommandResult:
+    """Outcome of executing a git command against a local or remote repository."""
+
+    command: tuple[str, ...] = ()
+    args: tuple[str, ...] = ()
+    target: str = "local"
+    host: str = ""
+    cwd: str = ""
+    remote: bool = False
+    returncode: int = 0
+    succeeded: bool = True
+    stdout: str = ""
+    stderr: str = ""
+    duration_seconds: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "command": list(self.command),
+            "args": list(self.args),
+            "target": self.target,
+            "host": self.host,
+            "cwd": self.cwd,
+            "remote": self.remote,
+            "returncode": self.returncode,
+            "succeeded": self.succeeded,
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "duration_seconds": self.duration_seconds,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> GitCommandResult:
+        returncode = int(data.get("returncode", 0))
+        return cls(
+            command=tuple(str(item) for item in data.get("command", ())),
+            args=tuple(str(item) for item in data.get("args", ())),
+            target=str(data.get("target", "local")),
+            host=str(data.get("host", "")),
+            cwd=str(data.get("cwd", "")),
+            remote=bool(data.get("remote", False)),
+            returncode=returncode,
+            succeeded=bool(data.get("succeeded", returncode == 0)),
+            stdout=str(data.get("stdout", "")),
+            stderr=str(data.get("stderr", "")),
+            duration_seconds=float(data.get("duration_seconds", 0.0)),
+        )
+
+
+@dataclass(frozen=True)
 class TriageFinding:
     """Structured finding collected during the analyze stage."""
 
@@ -514,6 +563,7 @@ __all__ = [
     "EnvOptionValue",
     "EvidenceRef",
     "GateOverrideRecord",
+    "GitCommandResult",
     "SourceStatus",
     "Stage",
     "StageRecord",

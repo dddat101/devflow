@@ -16,11 +16,18 @@ from devflow.adapters import (
     RemoteSshBuildAdapter,
     TriageReport,
     create_default_registry,
+    find_destructive_git_reason,
     parse_triage_output,
 )
 from devflow.adapters.build_command import render_command_template
 from devflow.domain.exceptions import ConfigError, ConnectivityError, ExecutionError
-from devflow.domain.models import BuildResult, SourceStatus, TriageFinding
+from devflow.domain.models import (
+    BuildResult,
+    EnvOptionValue,
+    GitCommandResult,
+    SourceStatus,
+    TriageFinding,
+)
 from devflow.infra.runner import DryRunRunner, FakeCommandRunner
 from devflow.ports.adapters import BuildAdapter, SourceAdapter
 from devflow.ports.runner import CommandResult
@@ -723,3 +730,190 @@ def test_command_and_remote_ssh_build_append_extra_args_when_placeholder_omitted
     ssh_cmd = ssh_runner.calls[0].argv[-1]
     parsed = shlex.split(ssh_cmd)
     assert "make board-a -j8 'TAG=v 1'" in parsed[-1]
+
+
+def test_git_source_adapter_prefer_remote_skips_local_mount_and_validates_options(
+    tmp_path: Path,
+) -> None:
+    adapter = GitSourceAdapter()
+
+    with pytest.raises(ConfigError, match="prefer_remote"):
+        adapter.validate_options({"prefer_remote": True})
+    with pytest.raises(ConfigError, match="prefer_remote"):
+        adapter.validate_options({"prefer_remote": True, "remote_host": "builder.example.invalid"})
+    with pytest.raises(ConfigError, match="prefer_remote"):
+        adapter.validate_options({"prefer_remote": "yes"})
+
+    env_opts = adapter.validate_options(
+        {
+            "repo_path": ".",
+            "prefer_remote": EnvOptionValue("true"),
+            "remote_host": "builder.example.invalid",
+            "remote_port": 2222,
+            "remote_user": "ci",
+            "remote_repo_path": "/workspace/fw",
+        }
+    )
+    assert env_opts.prefer_remote is True
+
+    ssh_only_runner = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=("ssh",), returncode=0, stdout="syslog\n"),
+            CommandResult(argv=("ssh",), returncode=0, stdout="a199ccf Implement logflash\n"),
+            CommandResult(argv=("ssh",), returncode=0, stdout=" M src/main.c\n"),
+            CommandResult(
+                argv=("ssh",),
+                returncode=0,
+                stdout="-rw-r--r-- 1 ci ci 1024 Dec  9 10:00 fw_logs/build_1.log\n",
+            ),
+        ]
+    )
+    remote_opts = {
+        "repo_path": str(tmp_path / "slow-samba-mount"),
+        "prefer_remote": True,
+        "remote_host": "builder.example.invalid",
+        "remote_port": 2222,
+        "remote_user": "ci",
+        "remote_repo_path": "/workspace/fw",
+        "remote_log_glob": "fw_logs/build_*.log",
+    }
+    remote_adapter = GitSourceAdapter(remote_opts, runner=ssh_only_runner, project_root=tmp_path)
+    details = remote_adapter.inspect_details()
+
+    assert details.source_mode == "remote"
+    assert details.branch == "syslog"
+    assert details.last_commit == "a199ccf Implement logflash"
+    assert details.dirty_count == 1
+    assert details.remote_online is True
+    assert details.remote_dirty_count == 1
+    assert details.latest_remote_log == "fw_logs/build_1.log"
+    assert details.status.path == "builder.example.invalid:/workspace/fw"
+    assert "mode=remote_ssh" in details.status.summary
+
+    # Every single command must go over ssh (never touching the local mount).
+    assert len(ssh_only_runner.calls) == 4
+    assert all(call.argv[0] == "ssh" for call in ssh_only_runner.calls)
+    assert "git rev-parse --abbrev-ref HEAD" in ssh_only_runner.calls[0].argv[-1]
+    assert "cd /workspace/fw && " in ssh_only_runner.calls[0].argv[-1]
+
+    # collect_triage emits only remote dirty warning (no duplicate local warning).
+    triage_runner = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=("ssh",), returncode=0, stdout="syslog\n"),
+            CommandResult(argv=("ssh",), returncode=0, stdout="a199ccf Implement logflash\n"),
+            CommandResult(argv=("ssh",), returncode=0, stdout=" M src/main.c\n"),
+            CommandResult(argv=("ssh",), returncode=0, stdout=""),
+        ]
+    )
+    findings = GitSourceAdapter(remote_opts, runner=triage_runner, project_root=tmp_path).collect_triage()
+    assert len(findings) == 1
+    assert "Remote git working tree" in findings[0].title
+
+    # SSH 255 in prefer_remote mode propagates ConnectivityError (exit code 4).
+    down_runner = FakeCommandRunner(
+        responses=[CommandResult(argv=("ssh",), returncode=255, stderr="Connection refused")]
+    )
+    with pytest.raises(ConnectivityError, match="Connection refused"):
+        GitSourceAdapter(remote_opts, runner=down_runner, project_root=tmp_path).inspect_details()
+
+
+def test_git_source_adapter_run_git_and_destructive_guard(tmp_path: Path) -> None:
+    safe_cases = [
+        ["status", "-s"],
+        ["log", "-n", "5", "--oneline"],
+        ["diff", "HEAD~1"],
+        ["add", "src/app.c"],
+        ["commit", "-m", "Add remote git support"],
+        ["restore", "--staged", "src/app.c"],
+        ["clean", "-nd"],
+        ["branch", "-d", "merged-branch"],
+        ["stash", "list"],
+    ]
+    for args in safe_cases:
+        assert find_destructive_git_reason(args) is None, f"Unexpectedly blocked safe args: {args}"
+
+    destructive_cases = [
+        ["reset", "--hard", "HEAD"],
+        ["reset", "--merge", "HEAD~1"],
+        ["-C", "sub", "reset", "--hard"],
+        ["checkout", "--", "src/app.c"],
+        ["checkout", "-f", "main"],
+        ["restore", "src/app.c"],
+        ["restore", "--staged", "--worktree", "src/app.c"],
+        ["clean", "-fd"],
+        ["push", "--force", "origin", "main"],
+        ["push", "-f", "origin", "main"],
+        ["push", "--force-with-lease=main", "origin", "main"],
+        ["push", "origin", "+main:main"],
+        ["commit", "--amend", "--no-edit"],
+        ["-c", "core.fileMode=false", "commit", "--amend"],
+        ["branch", "-D", "unmerged"],
+        ["rebase", "origin/main"],
+        ["stash", "drop"],
+        ["stash", "clear"],
+    ]
+    for args in destructive_cases:
+        assert find_destructive_git_reason(args) is not None, f"Failed to block destructive args: {args}"
+
+    remote_opts = {
+        "repo_path": ".",
+        "prefer_remote": True,
+        "remote_host": "builder.example.invalid",
+        "remote_port": 2222,
+        "remote_user": "ci",
+        "remote_repo_path": "/workspace/fw",
+    }
+    fake_runner = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=(), returncode=0, stdout=" M a.c\n"),
+            CommandResult(argv=(), returncode=0, stdout="local status\n"),
+            CommandResult(argv=(), returncode=0, stdout="HEAD is now at abc1234\n"),
+            CommandResult(argv=(), returncode=128, stderr="fatal: bad revision 'nope'\n"),
+            CommandResult(argv=(), returncode=255, stderr="ssh: connect failed\n"),
+        ]
+    )
+    adapter = GitSourceAdapter(remote_opts, runner=fake_runner, project_root=tmp_path)
+
+    # 1. Auto target uses remote SSH when prefer_remote=True.
+    res_remote = adapter.run_git(["status", "-s"])
+    assert isinstance(res_remote, GitCommandResult)
+    assert res_remote.succeeded is True
+    assert res_remote.remote is True
+    assert res_remote.target == "remote"
+    assert res_remote.host == "builder.example.invalid"
+    assert res_remote.cwd == "/workspace/fw"
+    assert res_remote.stdout == " M a.c\n"
+    assert fake_runner.calls[0].argv[0] == "ssh"
+    assert "cd /workspace/fw && git status -s" in fake_runner.calls[0].argv[-1]
+    assert GitCommandResult.from_dict(res_remote.to_dict()) == res_remote
+
+    # 2. Explicit target="local" runs locally even when prefer_remote=True.
+    res_local = adapter.run_git(["status", "-s"], target="local")
+    assert res_local.succeeded is True
+    assert res_local.remote is False
+    assert res_local.target == "local"
+    assert res_local.cwd == str(tmp_path.resolve())
+    assert fake_runner.calls[1].argv == ("git", "status", "-s")
+
+    # 3. Destructive command blocked unless allow_destructive=True.
+    with pytest.raises(ConfigError, match="allow-destructive"):
+        adapter.run_git(["reset", "--hard", "HEAD"])
+    res_allowed = adapter.run_git(["reset", "--hard", "HEAD"], allow_destructive=True)
+    assert res_allowed.succeeded is True
+    assert "git reset --hard HEAD" in fake_runner.calls[2].argv[-1]
+
+    # 4. Non-zero git exit returns succeeded=False without crashing.
+    res_fail = adapter.run_git(["rev-parse", "--verify", "nope"])
+    assert res_fail.succeeded is False
+    assert res_fail.returncode == 128
+    assert "bad revision" in res_fail.stderr
+
+    # 5. SSH 255 raises ConnectivityError.
+    with pytest.raises(ConnectivityError, match="connect failed"):
+        adapter.run_git(["status"])
+
+    # 6. Direct dry_run=True never invokes underlying runner.
+    calls_before = len(fake_runner.calls)
+    res_dry = adapter.run_git(["commit", "-m", "hello world"], dry_run=True)
+    assert res_dry.succeeded is True
+    assert len(fake_runner.calls) == calls_before

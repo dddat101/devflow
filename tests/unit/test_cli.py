@@ -215,6 +215,7 @@ def test_cli_schema_emits_valid_json_catalog(
         "run",
         "stage",
         "status",
+        "git",
         "build",
         "deploy",
         "verify",
@@ -738,3 +739,111 @@ def test_cli_keyboard_interrupt_exits_130_cleanly_in_human_and_json_modes(
     assert payload["ok"] is False
     assert payload["exit_code"] == 130
     assert payload["error"]["kind"] == "interrupted"
+
+
+def test_cli_git_command_remote_local_guard_dry_run_and_exit_codes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import yaml
+
+    cfg_path = _write_basic_project_yaml(tmp_path)
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw["source"]["options"] = {
+        "repo_path": ".",
+        "prefer_remote": True,
+        "remote_host": "builder.example.invalid",
+        "remote_port": 2222,
+        "remote_user": "ci",
+        "remote_repo_path": "/workspace/fw",
+    }
+    cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    # 1. Remote git execution via SSH when prefer_remote=true.
+    runner_ok = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=(), returncode=0, stdout=" M src/main.c\n"),
+            CommandResult(argv=(), returncode=0, stdout="local-out\n"),
+            CommandResult(argv=(), returncode=0, stdout="checked out\n"),
+        ]
+    )
+    rc = main(["git", "--json", "--", "status", "-s"], runner=runner_ok)
+    payload = _parse_single_json_stdout(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["command"] == "git"
+    assert payload["ok"] is True
+    assert payload["data"]["result"]["remote"] is True
+    assert payload["data"]["result"]["target"] == "remote"
+    assert payload["data"]["result"]["cwd"] == "/workspace/fw"
+    assert payload["data"]["result"]["stdout"] == " M src/main.c\n"
+    assert runner_ok.calls[0].argv[0] == "ssh"
+    assert "cd /workspace/fw && git status -s" in runner_ok.calls[0].argv[-1]
+
+    # 2. --local overrides prefer_remote=true.
+    rc_local = main(["git", "--local", "--json", "--", "status", "-s"], runner=runner_ok)
+    payload_local = _parse_single_json_stdout(capsys.readouterr().out)
+    assert rc_local == 0
+    assert payload_local["data"]["result"]["remote"] is False
+    assert payload_local["data"]["result"]["target"] == "local"
+    assert runner_ok.calls[1].argv == ("git", "status", "-s")
+
+    # 3. Destructive git command is blocked with exit code 2 unless --allow-destructive is set.
+    rc_blocked = main(["git", "--json", "--", "checkout", "--", "README.md"], runner=runner_ok)
+    payload_blocked = _parse_single_json_stdout(capsys.readouterr().out)
+    assert rc_blocked == 2
+    assert payload_blocked["ok"] is False
+    assert payload_blocked["error"]["kind"] == "config"
+    assert "allow-destructive" in payload_blocked["error"]["message"]
+    assert len(runner_ok.calls) == 2
+
+    rc_forced = main(
+        ["git", "--allow-destructive", "--json", "--", "checkout", "--", "README.md"],
+        runner=runner_ok,
+    )
+    payload_forced = _parse_single_json_stdout(capsys.readouterr().out)
+    assert rc_forced == 0
+    assert payload_forced["ok"] is True
+    assert "git checkout -- README.md" in runner_ok.calls[2].argv[-1]
+
+    # 4. --dry-run records command without running git.
+    runner_dry_inner = FakeCommandRunner()
+    rc_dry = main(
+        ["git", "--dry-run", "--json", "--", "commit", "-m", "hello world"],
+        runner=runner_dry_inner,
+    )
+    payload_dry = _parse_single_json_stdout(capsys.readouterr().out)
+    assert rc_dry == 0
+    assert payload_dry["data"]["dry_run"] is True
+    assert len(payload_dry["data"]["dry_run_commands"]) == 1
+    import shlex
+
+    assert "git commit -m 'hello world'" in shlex.split(payload_dry["data"]["dry_run_commands"][0])[-1]
+    assert runner_dry_inner.calls == []
+
+    # 5. Non-zero git exit maps to exit code 1; SSH 255 maps to exit code 4; missing args -> 2.
+    runner_err = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=(), returncode=128, stderr="fatal: not a git repository\n"),
+            CommandResult(argv=(), returncode=255, stderr="ssh: connect timed out\n"),
+        ]
+    )
+    rc_git_fail = main(["git", "--json", "--", "rev-parse", "HEAD"], runner=runner_err)
+    payload_git_fail = _parse_single_json_stdout(capsys.readouterr().out)
+    assert rc_git_fail == 1
+    assert payload_git_fail["ok"] is False
+    assert payload_git_fail["error"]["kind"] == "execution"
+    assert payload_git_fail["error"]["returncode"] == 128
+
+    rc_ssh_fail = main(["git", "--json", "--", "status"], runner=runner_err)
+    payload_ssh_fail = _parse_single_json_stdout(capsys.readouterr().out)
+    assert rc_ssh_fail == 4
+    assert payload_ssh_fail["ok"] is False
+    assert payload_ssh_fail["error"]["kind"] == "connectivity"
+
+    rc_missing = main(["git", "--json", "--"], runner=runner_err)
+    payload_missing = _parse_single_json_stdout(capsys.readouterr().out)
+    assert rc_missing == 2
+    assert payload_missing["ok"] is False
+    assert payload_missing["error"]["kind"] == "config"
