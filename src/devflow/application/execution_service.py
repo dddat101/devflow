@@ -352,6 +352,7 @@ class ExecutionService:
         self,
         git_args: Sequence[str],
         *,
+        repo: str | None = None,
         target: str = "auto",
         allow_destructive: bool = False,
         dry_run: bool = False,
@@ -373,7 +374,10 @@ class ExecutionService:
                 f"Source adapter '{self._config.source.adapter}' does not support git command execution."
             )
 
-        self._presenter.step(f"Running git command ({self._config.source.adapter}, target={target})")
+        repo_suffix = f", repo={repo}" if repo else ""
+        self._presenter.step(
+            f"Running git command ({self._config.source.adapter}, target={target}{repo_suffix})"
+        )
         with self._presenter.live_status("Executing git command..."):
             git_result = invoke_with_supported_kwargs(
                 run_git_fn,
@@ -381,6 +385,7 @@ class ExecutionService:
                 self._config.project_root,
                 self._config.source.options,
                 optional_kwargs={
+                    "repo": repo,
                     "target": target,
                     "allow_destructive": allow_destructive,
                     "dry_run": dry_run,

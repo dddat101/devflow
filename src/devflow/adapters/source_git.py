@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from devflow.adapters.registry import (
@@ -19,7 +20,7 @@ from devflow.domain.models import GitCommandResult, SourceStatus, TriageFinding
 from devflow.infra.runner import DryRunRunner, LocalRunner, SshRunner
 from devflow.ports.runner import CommandRunner
 
-_ALLOWED_GIT_OPTIONS: frozenset[str] = frozenset(
+_ALLOWED_REPO_OPTIONS: frozenset[str] = frozenset(
     {
         "repo_path",
         "prefer_remote",
@@ -31,6 +32,7 @@ _ALLOWED_GIT_OPTIONS: frozenset[str] = frozenset(
         "remote_log_glob",
     }
 )
+_ALLOWED_GIT_OPTIONS: frozenset[str] = _ALLOWED_REPO_OPTIONS | frozenset({"repos"})
 
 _FORBIDDEN_GLOB_CHARS: frozenset[str] = frozenset({";", "&", "|", "`", "$", "\n", "\r", ">", "<"})
 _VALID_GIT_TARGETS: frozenset[str] = frozenset({"auto", "local", "remote"})
@@ -60,6 +62,9 @@ class GitSourceOptions:
     remote_key_path: str = ""
     remote_repo_path: str = ""
     remote_log_glob: str = ""
+    repos: Mapping[str, GitSourceOptions] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
 
 @dataclass(frozen=True)
@@ -215,58 +220,60 @@ class GitSourceAdapter:
         self._project_root = Path(project_root) if project_root is not None else Path(".")
 
     @staticmethod
-    def validate_options(raw_options: Mapping[str, Any]) -> GitSourceOptions:
-        """Strictly validate ``source.git`` options and return a frozen dataclass."""
-        data = ensure_options_mapping(raw_options, context="source.git.options")
-        reject_unknown_keys(data, _ALLOWED_GIT_OPTIONS, context="source.git.options")
-
+    def _validate_single_repo(
+        data: Mapping[str, Any],
+        *,
+        context: str,
+        default_remote_host: str = "",
+        default_remote_port: int = 22,
+        default_remote_user: str = "",
+        default_remote_key_path: str = "",
+    ) -> GitSourceOptions:
         repo_path = require_str(
             data.get("repo_path", "."),
-            field="source.git.options.repo_path",
+            field=f"{context}.repo_path",
             allow_empty=False,
         )
         prefer_remote = require_bool(
             data.get("prefer_remote", False),
-            field="source.git.options.prefer_remote",
+            field=f"{context}.prefer_remote",
         )
         remote_host = require_str(
-            data.get("remote_host", ""),
-            field="source.git.options.remote_host",
+            data.get("remote_host", default_remote_host),
+            field=f"{context}.remote_host",
             allow_empty=True,
             allow_whitespace=False,
         )
         remote_port = require_port(
-            data.get("remote_port", 22),
-            field="source.git.options.remote_port",
+            data.get("remote_port", default_remote_port),
+            field=f"{context}.remote_port",
         )
         remote_user = require_str(
-            data.get("remote_user", ""),
-            field="source.git.options.remote_user",
+            data.get("remote_user", default_remote_user),
+            field=f"{context}.remote_user",
             allow_empty=True,
             allow_whitespace=False,
         )
         remote_key_path = require_str(
-            data.get("remote_key_path", ""),
-            field="source.git.options.remote_key_path",
+            data.get("remote_key_path", default_remote_key_path),
+            field=f"{context}.remote_key_path",
             allow_empty=True,
         )
         remote_repo_path = require_str(
             data.get("remote_repo_path", ""),
-            field="source.git.options.remote_repo_path",
+            field=f"{context}.remote_repo_path",
             allow_empty=True,
         )
         remote_log_glob = require_str(
             data.get("remote_log_glob", ""),
-            field="source.git.options.remote_log_glob",
+            field=f"{context}.remote_log_glob",
             allow_empty=True,
         )
         if any(ch in _FORBIDDEN_GLOB_CHARS for ch in remote_log_glob):
-            raise ConfigError(
-                "Invalid characters in 'source.git.options.remote_log_glob'."
-            )
+            raise ConfigError(f"Invalid characters in '{context}.remote_log_glob'.")
         if prefer_remote and (not remote_host or not remote_repo_path):
             raise ConfigError(
-                "'source.git.options.prefer_remote=true' requires both "
+                f"'{context}.prefer_remote=true' requires both "
                 "'remote_host' and 'remote_repo_path'."
             )
 
@@ -280,6 +287,69 @@ class GitSourceAdapter:
             remote_repo_path=remote_repo_path,
             remote_log_glob=remote_log_glob,
         )
+
+    @staticmethod
+    def validate_options(raw_options: Mapping[str, Any]) -> GitSourceOptions:
+        """Strictly validate ``source.git`` options and return a frozen dataclass."""
+        data = ensure_options_mapping(raw_options, context="source.git.options")
+        reject_unknown_keys(data, _ALLOWED_GIT_OPTIONS, context="source.git.options")
+
+        primary = GitSourceAdapter._validate_single_repo(
+            data,
+            context="source.git.options",
+        )
+
+        raw_repos = data.get("repos")
+        parsed_repos: dict[str, GitSourceOptions] = {}
+        if raw_repos is not None:
+            repos_map = ensure_options_mapping(raw_repos, context="source.git.options.repos")
+            for raw_name, raw_entry in repos_map.items():
+                if not isinstance(raw_name, str) or not raw_name.strip() or any(
+                    ch.isspace() for ch in raw_name
+                ):
+                    raise ConfigError(
+                        f"Invalid repository name in 'source.git.options.repos': {raw_name!r}"
+                    )
+                repo_name = raw_name.strip()
+                entry_ctx = f"source.git.options.repos.{repo_name}"
+                entry_map = ensure_options_mapping(raw_entry, context=entry_ctx)
+                reject_unknown_keys(entry_map, _ALLOWED_REPO_OPTIONS, context=entry_ctx)
+                parsed_repos[repo_name] = GitSourceAdapter._validate_single_repo(
+                    entry_map,
+                    context=entry_ctx,
+                    default_remote_host=primary.remote_host,
+                    default_remote_port=primary.remote_port,
+                    default_remote_user=primary.remote_user,
+                    default_remote_key_path=primary.remote_key_path,
+                )
+
+        return GitSourceOptions(
+            repo_path=primary.repo_path,
+            prefer_remote=primary.prefer_remote,
+            remote_host=primary.remote_host,
+            remote_port=primary.remote_port,
+            remote_user=primary.remote_user,
+            remote_key_path=primary.remote_key_path,
+            remote_repo_path=primary.remote_repo_path,
+            remote_log_glob=primary.remote_log_glob,
+            repos=MappingProxyType(parsed_repos),
+        )
+
+    @staticmethod
+    def _select_repo_options(
+        opts: GitSourceOptions,
+        repo: str | None,
+    ) -> GitSourceOptions:
+        if repo is None or not repo.strip():
+            return opts
+        key = repo.strip()
+        selected = opts.repos.get(key)
+        if selected is None:
+            available = ", ".join(sorted(opts.repos.keys())) or "(none)"
+            raise ConfigError(
+                f"Unknown source repository '{key}'. Configured named repos: {available}"
+            )
+        return selected
 
     def _resolve_options(
         self, options: Mapping[str, Any] | GitSourceOptions | None
@@ -469,6 +539,7 @@ class GitSourceAdapter:
         project_root: Path | None = None,
         options: Mapping[str, Any] | GitSourceOptions | None = None,
         *,
+        repo: str | None = None,
         target: str = "auto",
         allow_destructive: bool = False,
         dry_run: bool = False,
@@ -493,7 +564,7 @@ class GitSourceAdapter:
                 )
 
         root = Path(project_root) if project_root is not None else self._project_root
-        opts = self._resolve_options(options)
+        opts = self._select_repo_options(self._resolve_options(options), repo)
 
         if normalized_target == "remote":
             use_remote = True

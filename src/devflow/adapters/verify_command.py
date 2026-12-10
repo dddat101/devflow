@@ -19,15 +19,28 @@ from devflow.adapters.build_command import (
 from devflow.adapters.registry import (
     ensure_options_mapping,
     reject_unknown_keys,
+    require_port,
     require_str,
 )
 from devflow.domain.exceptions import CommandError, ConfigError
 from devflow.domain.models import VerifyResult
-from devflow.infra.runner import LocalRunner
+from devflow.infra.runner import LocalRunner, SshRunner
 from devflow.ports.runner import CommandRunner
 
 _ALLOWED_COMMAND_VERIFY_OPTIONS: frozenset[str] = frozenset(
-    {"cwd", "cmd_template", "probe_cmd", "stats_cmd"}
+    {
+        "cwd",
+        "cmd_template",
+        "probe_cmd",
+        "stats_cmd",
+        "remote_host",
+        "remote_port",
+        "remote_user",
+        "remote_key_path",
+        "remote_cwd",
+        "env_bootstrap",
+        "extra_path",
+    }
 )
 
 
@@ -39,6 +52,13 @@ class CommandVerifyOptions:
     cmd_template: str = ""
     probe_cmd: str = ""
     stats_cmd: str = ""
+    remote_host: str = ""
+    remote_port: int = 22
+    remote_user: str = ""
+    remote_key_path: str = ""
+    remote_cwd: str = ""
+    env_bootstrap: str = ""
+    extra_path: str = ""
 
 
 class CommandVerifyAdapter:
@@ -51,6 +71,7 @@ class CommandVerifyAdapter:
         options: Mapping[str, Any] | CommandVerifyOptions | None = None,
         *,
         runner: CommandRunner | None = None,
+        ssh_runner: CommandRunner | None = None,
         project_root: Path | None = None,
     ) -> None:
         if isinstance(options, CommandVerifyOptions):
@@ -61,6 +82,7 @@ class CommandVerifyAdapter:
             self.options = CommandVerifyOptions()
 
         self.runner: CommandRunner = runner if runner is not None else LocalRunner()
+        self._ssh_runner = ssh_runner
         self._project_root = Path(project_root) if project_root is not None else Path(".")
 
     @staticmethod
@@ -91,13 +113,87 @@ class CommandVerifyAdapter:
             field="verify.command.options.stats_cmd",
             allow_empty=True,
         )
+        remote_host = require_str(
+            data.get("remote_host", ""),
+            field="verify.command.options.remote_host",
+            allow_empty=True,
+            allow_whitespace=False,
+        )
+        remote_port = require_port(
+            data.get("remote_port", 22),
+            field="verify.command.options.remote_port",
+        )
+        remote_user = require_str(
+            data.get("remote_user", ""),
+            field="verify.command.options.remote_user",
+            allow_empty=True,
+            allow_whitespace=False,
+        )
+        remote_key_path = require_str(
+            data.get("remote_key_path", ""),
+            field="verify.command.options.remote_key_path",
+            allow_empty=True,
+        )
+        remote_cwd = require_str(
+            data.get("remote_cwd", ""),
+            field="verify.command.options.remote_cwd",
+            allow_empty=True,
+        )
+        env_bootstrap = require_str(
+            data.get("env_bootstrap", ""),
+            field="verify.command.options.env_bootstrap",
+            allow_empty=True,
+        )
+        extra_path = require_str(
+            data.get("extra_path", ""),
+            field="verify.command.options.extra_path",
+            allow_empty=True,
+        )
 
         return CommandVerifyOptions(
             cwd=cwd,
             cmd_template=cmd_template,
             probe_cmd=probe_cmd,
             stats_cmd=stats_cmd,
+            remote_host=remote_host,
+            remote_port=remote_port,
+            remote_user=remote_user,
+            remote_key_path=remote_key_path,
+            remote_cwd=remote_cwd,
+            env_bootstrap=env_bootstrap,
+            extra_path=extra_path,
         )
+
+    def _get_ssh_runner(
+        self,
+        opts: CommandVerifyOptions,
+        inner_runner: CommandRunner,
+    ) -> CommandRunner:
+        if self._ssh_runner is not None and inner_runner is self.runner:
+            return self._ssh_runner
+        return SshRunner(
+            opts.remote_host,
+            user=opts.remote_user or None,
+            port=opts.remote_port,
+            identity_file=opts.remote_key_path or None,
+            inner=inner_runner,
+        )
+
+    @staticmethod
+    def _wrap_remote_shell_argv(
+        opts: CommandVerifyOptions,
+        argv: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        if not opts.extra_path.strip() and not opts.env_bootstrap.strip():
+            return argv
+        parts: list[str] = []
+        if opts.extra_path.strip():
+            parts.append(f"export PATH={shlex.quote(opts.extra_path.strip())}:$PATH")
+        if opts.env_bootstrap.strip():
+            parts.append(opts.env_bootstrap.strip())
+        parts.append(shlex.join(argv))
+        shell_bin = "bash" if "source " in opts.env_bootstrap else "sh"
+        return (shell_bin, "-c", " && ".join(parts))
 
     def _resolve_options(
         self, options: Mapping[str, Any] | CommandVerifyOptions | None
@@ -172,10 +268,17 @@ class CommandVerifyAdapter:
         if "{extra_args}" not in template and extra_tokens:
             argv = argv + extra_tokens
 
-        work_dir = resolve_project_path(root, opts.cwd)
+        if opts.remote_host:
+            exec_runner = self._get_ssh_runner(opts, active_runner)
+            exec_argv = self._wrap_remote_shell_argv(opts, argv)
+            exec_cwd: str | Path = opts.remote_cwd.strip() or opts.cwd
+        else:
+            exec_runner = active_runner
+            exec_argv = argv
+            exec_cwd = resolve_project_path(root, opts.cwd)
 
         try:
-            res = active_runner.run(argv, cwd=work_dir, check=True)
+            res = exec_runner.run(exec_argv, cwd=exec_cwd, check=True)
         except CommandError as exc:
             detail = exc.stderr.strip() or exc.stdout.strip() or str(exc)
             return VerifyResult(

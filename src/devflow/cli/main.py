@@ -292,7 +292,7 @@ def _build_schema_catalog() -> dict[str, Any]:
                     "(remote SSH when prefer_remote=true or --remote is passed, otherwise local)."
                 ),
                 "args": ["-- <git_args...>"],
-                "options": ["--remote", "--local", "--allow-destructive"],
+                "options": ["--repo", "--remote", "--local", "--allow-destructive"],
             },
             "build": {
                 "summary": "Execute configured build adapter and record build/triage evidence.",
@@ -587,6 +587,11 @@ def _build_parser() -> _DevflowArgumentParser:
         "git",
         parents=[global_parent],
         help="Run a git command on the configured source repository (remote SSH or local).",
+    )
+    p_git.add_argument(
+        "--repo",
+        default=None,
+        help="Named repository under source.options.repos (defaults to primary source repo).",
     )
     git_target_grp = p_git.add_mutually_exclusive_group()
     git_target_grp.add_argument(
@@ -944,6 +949,7 @@ def _handle_execution(
         git_target = "remote" if args.git_remote else ("local" if args.git_local else "auto")
         g_out = execution.git(
             raw_git_args,
+            repo=args.repo,
             target=git_target,
             allow_destructive=bool(args.allow_destructive),
             dry_run=dry_run,

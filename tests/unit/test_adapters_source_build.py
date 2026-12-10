@@ -917,3 +917,45 @@ def test_git_source_adapter_run_git_and_destructive_guard(tmp_path: Path) -> Non
     res_dry = adapter.run_git(["commit", "-m", "hello world"], dry_run=True)
     assert res_dry.succeeded is True
     assert len(fake_runner.calls) == calls_before
+
+
+def test_git_source_adapter_named_repos_inherit_ssh_and_route_run_git(tmp_path: Path) -> None:
+    opts = {
+        "repo_path": str(tmp_path / "fw"),
+        "prefer_remote": True,
+        "remote_host": "builder.example.invalid",
+        "remote_port": 2222,
+        "remote_user": "ci",
+        "remote_repo_path": "/workspace/fw",
+        "repos": {
+            "frontend": {
+                "repo_path": str(tmp_path / "frontend"),
+                "prefer_remote": True,
+                "remote_repo_path": "/workspace/frontend",
+            }
+        },
+    }
+    fake_runner = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=(), returncode=0, stdout=" M src/App.vue\n"),
+            CommandResult(argv=(), returncode=0, stdout="?? local.txt\n"),
+        ]
+    )
+    adapter = GitSourceAdapter(opts, runner=fake_runner, project_root=tmp_path)
+
+    res_fe = adapter.run_git(["status", "-s"], repo="frontend")
+    assert res_fe.succeeded is True
+    assert res_fe.remote is True
+    assert res_fe.host == "builder.example.invalid"
+    assert res_fe.cwd == "/workspace/frontend"
+    assert fake_runner.calls[0].argv[0] == "ssh"
+    assert "-p" in fake_runner.calls[0].argv
+    assert "2222" in fake_runner.calls[0].argv
+    assert "cd /workspace/frontend && git status -s" in fake_runner.calls[0].argv[-1]
+
+    res_local = adapter.run_git(["status", "-s"], repo="frontend", target="local")
+    assert res_local.remote is False
+    assert res_local.cwd == str((tmp_path / "frontend").resolve())
+
+    with pytest.raises(ConfigError, match="Unknown source repository 'unknown'"):
+        adapter.run_git(["status"], repo="unknown")

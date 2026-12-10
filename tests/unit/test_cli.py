@@ -847,3 +847,42 @@ def test_cli_git_command_remote_local_guard_dry_run_and_exit_codes(
     assert rc_missing == 2
     assert payload_missing["ok"] is False
     assert payload_missing["error"]["kind"] == "config"
+
+
+def test_cli_git_named_repo_flag(tmp_path: Path, monkeypatch, capsys) -> None:
+    (tmp_path / "devflow.yaml").write_text(
+        """
+schema_version: 1
+source:
+  adapter: "git"
+  options:
+    repo_path: "."
+    prefer_remote: true
+    remote_host: "builder.example.invalid"
+    remote_port: 2222
+    remote_user: "ci"
+    remote_repo_path: "/workspace/fw"
+    repos:
+      frontend:
+        repo_path: "frontend"
+        prefer_remote: true
+        remote_repo_path: "/workspace/frontend"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    runner = FakeCommandRunner(
+        responses=[CommandResult(argv=(), returncode=0, stdout=" M src/App.vue\n")]
+    )
+    rc = main(["git", "--repo", "frontend", "--json", "--", "status", "-s"], runner=runner)
+    payload = _parse_single_json_stdout(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["ok"] is True
+    assert payload["data"]["result"]["cwd"] == "/workspace/frontend"
+    assert "cd /workspace/frontend && git status -s" in runner.calls[0].argv[-1]
+
+    rc_unknown = main(["git", "--repo", "nope", "--json", "--", "status"], runner=runner)
+    payload_unknown = _parse_single_json_stdout(capsys.readouterr().out)
+    assert rc_unknown == 2
+    assert payload_unknown["ok"] is False
+    assert payload_unknown["error"]["kind"] == "config"

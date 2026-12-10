@@ -1099,3 +1099,43 @@ def test_discover_netlab_artifacts_tolerates_malformed_auxiliary_json_and_valida
     (bad_sc_dir / "scorecard.json").write_text("{broken", encoding="utf-8")
     with pytest.raises(ExecutionError, match="Scorecard"):
         discover_netlab_artifacts(bad_sc_dir)
+
+
+def test_command_verify_adapter_remote_ssh_execution_and_probe(tmp_path: Path) -> None:
+    opts = {
+        "cwd": str(tmp_path / "frontend"),
+        "remote_host": "builder.example.invalid",
+        "remote_port": 2222,
+        "remote_user": "ci",
+        "remote_cwd": "/workspace/frontend",
+        "extra_path": "/usr/local/bin",
+        "cmd_template": "sh -c 'yarn typecheck && yarn lint && yarn build:base'",
+        "probe_cmd": "sh -c 'node -v && yarn -v'",
+    }
+    runner = FakeCommandRunner(
+        responses=[
+            CommandResult(argv=(), returncode=0, stdout="v24.4.1\n4.17.0\n"),
+            CommandResult(argv=(), returncode=0, stdout="built in 12s\n"),
+            CommandResult(argv=(), returncode=255, stderr="ssh: connect failed\n"),
+        ]
+    )
+    adapter = CommandVerifyAdapter(opts, runner=runner, project_root=tmp_path)
+
+    probe_res = adapter.verify(tmp_path, opts, suite="frontend", probe=True)
+    assert probe_res.passed is True
+    assert runner.calls[0].argv[0] == "ssh"
+    assert "-p" in runner.calls[0].argv and "2222" in runner.calls[0].argv
+    assert "cd /workspace/frontend &&" in runner.calls[0].argv[-1]
+    assert "export PATH=/usr/local/bin:$PATH" in runner.calls[0].argv[-1]
+    assert "yarn -v" in runner.calls[0].argv[-1]
+
+    build_res = adapter.verify(tmp_path, opts, suite="frontend")
+    assert build_res.passed is True
+    assert "yarn build:base" in runner.calls[1].argv[-1]
+
+    with pytest.raises(ConnectivityError, match="connect failed"):
+        adapter.verify(tmp_path, opts, suite="frontend")
+
+    dry_res = adapter.verify(tmp_path, opts, suite="frontend", dry_run=True)
+    assert dry_res.passed is True
+    assert len(runner.calls) == 3
