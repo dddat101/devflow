@@ -13,20 +13,24 @@ This guide walks through installing, configuring, and operating `devflow` -- bot
 
 ### Install `devflow`
 
-From the `devflow` repository root:
+From the `devflow` repository root, create a virtual environment and install in editable mode (works cleanly on Linux distributions that enforce PEP 668 / `externally-managed-environment`):
 
 ```bash
 cd /path/to/workspace/devflow
-pip install --no-build-isolation --no-deps -e .
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
 ```
 
-If your Linux distribution enforces PEP 668 (`externally-managed-environment`), install into your user site instead:
+If you are working offline and already have `setuptools`, `pyyaml`, and `rich` installed in your system Python, create the virtual environment with `--system-site-packages` instead:
 
 ```bash
-pip install --user --break-system-packages --no-build-isolation --no-deps -e .
+cd /path/to/workspace/devflow
+python3 -m venv --system-site-packages .venv
+.venv/bin/pip install --no-build-isolation --no-deps -e .
 ```
 
-Ensure `~/.local/bin` is on your `PATH`, then verify the CLI:
+Verify the CLI (with `.venv` activated, or directly via `.venv/bin/devflow`):
 
 ```bash
 devflow schema --json
@@ -42,7 +46,9 @@ PYTHONPATH=/path/to/workspace/devflow/src python3 -m devflow schema --json
 
 ```bash
 cd /path/to/workspace/netlab
-pip install --no-build-isolation --no-deps -e .
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
 netlab diagnose
 ```
 

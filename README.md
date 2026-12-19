@@ -15,9 +15,11 @@ Standalone, deterministic, vendor-neutral 5-stage development workflow toolkit f
 
 ## Quickstart
 
-Install in editable or standard mode:
+Create a virtual environment and install in editable mode:
 
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -e .
 ```
 
