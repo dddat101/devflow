@@ -111,6 +111,7 @@ class ReportService:
         reason: str = "",
         *,
         actor: str = "",
+        metrics: Mapping[str, Any] | None = None,
     ) -> AcceptanceReport:
         """Validate workflow gate, aggregate evidence, render reports, and update state."""
         if not self._config.report.enabled:
@@ -219,14 +220,20 @@ class ReportService:
             json_path=json_path,
         )
 
+        if isinstance(metrics, Mapping):
+            drift_info = metrics.get("drift") if isinstance(metrics.get("drift"), Mapping) else {}
+            if drift_info.get("drifted"):
+                reasons = "; ".join(str(r) for r in drift_info.get("reasons", []))
+                self._presenter.warn(f"Code drift detected since last passing verify: {reasons}")
+
         if "markdown" in target_formats:
-            md_text = self._render_markdown(renderer, report, evidence_summary)
+            md_text = self._render_markdown(renderer, report, evidence_summary, metrics=metrics)
             self._write_report_file(
                 resolved_run_id, output_dir, "05_acceptance_report.md", md_text
             )
 
         if "json" in target_formats:
-            json_text = self._render_json(renderer, report, evidence_summary)
+            json_text = self._render_json(renderer, report, evidence_summary, metrics=metrics)
             self._write_report_file(
                 resolved_run_id, output_dir, "05_acceptance_report.json", json_text
             )
@@ -256,13 +263,18 @@ class ReportService:
         renderer: Any,
         report: AcceptanceReport,
         evidence_summary: Mapping[str, Any],
+        *,
+        metrics: Mapping[str, Any] | None = None,
     ) -> str:
         if hasattr(renderer, "render_markdown"):
             return str(
                 invoke_with_supported_kwargs(
                     renderer.render_markdown,
                     report,
-                    optional_kwargs={"evidence_summary": evidence_summary},
+                    optional_kwargs={
+                        "evidence_summary": evidence_summary,
+                        "metrics": metrics,
+                    },
                 )
             )
         return str(renderer.render(report, self._config.report.options))
@@ -272,13 +284,18 @@ class ReportService:
         renderer: Any,
         report: AcceptanceReport,
         evidence_summary: Mapping[str, Any],
+        *,
+        metrics: Mapping[str, Any] | None = None,
     ) -> str:
         if hasattr(renderer, "render_json"):
             return str(
                 invoke_with_supported_kwargs(
                     renderer.render_json,
                     report,
-                    optional_kwargs={"evidence_summary": evidence_summary},
+                    optional_kwargs={
+                        "evidence_summary": evidence_summary,
+                        "metrics": metrics,
+                    },
                 )
             )
         payload: dict[str, Any] = {
@@ -286,6 +303,8 @@ class ReportService:
             **report.to_dict(),
             "evidence": dict(evidence_summary),
         }
+        if metrics is not None:
+            payload["metrics"] = dict(metrics)
         return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
     def _write_report_file(

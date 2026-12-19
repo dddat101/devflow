@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
+import os
 from pathlib import Path
 import sys
+import time
 from typing import Any, NoReturn, TextIO
 
 import yaml
@@ -22,7 +24,16 @@ from devflow.domain.exceptions import (
     ExitCode,
 )
 from devflow.domain.stages import STAGE_ORDER, Stage, StageStatus
-from devflow.infra import DryRunRunner, FileStateStore, LocalRunner, tee_output_to_file
+from devflow.infra import (
+    DryRunRunner,
+    FileStateStore,
+    LocalRunner,
+    append_event,
+    compute_metrics,
+    probe_git_fingerprint,
+    read_events,
+    tee_output_to_file,
+)
 from devflow.ports.presenter import ConsolePresenter
 from devflow.ports.runner import CommandRunner
 from devflow.presentation import create_presenter
@@ -250,6 +261,7 @@ def _build_schema_catalog() -> dict[str, Any]:
             "--config",
             "--project-root",
             "--run",
+            "--actor",
             "--json",
             "--no-color",
             "--dry-run/-n",
@@ -352,6 +364,11 @@ def _build_schema_catalog() -> dict[str, Any]:
                     }
                 },
             },
+            "metrics": {
+                "summary": "Summarize workflow event log metrics, retry counts, timings, and git drift.",
+                "args": ["[run_id]"],
+                "options": ["--all"],
+            },
             "schema": {
                 "summary": "Emit machine-readable schema version, stages, exit codes, and command catalog.",
                 "options": [],
@@ -385,6 +402,12 @@ def _add_global_flags(
         default=_opt_default(None),
         metavar="ID",
         help="Target specific run ID instead of active run.",
+    )
+    target.add_argument(
+        "--actor",
+        default=_opt_default(None),
+        metavar="NAME",
+        help="Actor label recorded in events.jsonl (defaults to DEVFLOW_ACTOR env var).",
     )
     target.add_argument(
         "--json",
@@ -751,6 +774,25 @@ def _build_parser() -> _DevflowArgumentParser:
     p_report_gen.add_argument("--reason", default="", help="Override reason when --force is set.")
     p_report_gen.add_argument("--by", default="", help="Actor recorded on forced gate override.")
 
+    p_metrics = sub.add_parser(
+        "metrics",
+        parents=[global_parent],
+        help="Summarize events.jsonl workflow metrics, retries, timings, and git drift.",
+    )
+    p_metrics.add_argument(
+        "run_id",
+        nargs="?",
+        default=None,
+        help="Run ID to summarize (defaults to --run or active run).",
+    )
+    p_metrics.add_argument(
+        "--all",
+        dest="all_runs",
+        action="store_true",
+        default=False,
+        help="Aggregate metrics across all persisted runs and project-level events.",
+    )
+
     sub.add_parser(
         "schema",
         parents=[global_parent],
@@ -866,12 +908,163 @@ def _handle_run(
     if action == "show":
         target_id = args.run_id if args.run_id is not None else args.run
         state = workflow.get_run(target_id)
-        return {
+        payload: dict[str, Any] = {
             "run_id": state.work_id,
             "stages": {s.value: rec.status.value for s, rec in state.stages.items()},
             "state": state.to_dict(),
         }
+        events_file = store.events_path(state.work_id)
+        if events_file.is_file():
+            ev_list = read_events(events_file)
+            git_fp = _probe_cfg_git(workflow._config)
+            m = compute_metrics(ev_list, run_id=state.work_id, state=state, current_git=git_fp)
+            payload["drift"] = m["drift"]
+        return payload
     raise _CliUsageError(f"Unknown run subcommand: {action}")
+
+
+def _resolve_source_repo_dir(cfg: Any) -> Path:
+    raw = cfg.source.options.get("repo_path")
+    if isinstance(raw, str) and raw.strip():
+        cand = Path(raw)
+        return cand if cand.is_absolute() else (cfg.project_root / cand).resolve()
+    return cfg.project_root
+
+
+def _probe_cfg_git(cfg: Any) -> Any:
+    return probe_git_fingerprint(
+        _resolve_source_repo_dir(cfg),
+        ignore_dir=cfg.workflow.state_dir,
+    )
+
+
+def _resolve_actor(args: argparse.Namespace) -> str:
+    raw = getattr(args, "actor", None)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    env_actor = os.environ.get("DEVFLOW_ACTOR", "").strip()
+    return env_actor or "unknown"
+
+
+def _handle_metrics(
+    args: argparse.Namespace,
+    cfg: Any,
+    store: FileStateStore,
+) -> dict[str, Any]:
+    git_fp = _probe_cfg_git(cfg)
+    if bool(getattr(args, "all_runs", False)):
+        all_events: list[dict[str, Any]] = []
+        all_events.extend(read_events(store.events_path(None)))
+        runs = store.list_runs()
+        for item in runs:
+            all_events.extend(read_events(store.events_path(item.work_id)))
+        all_events.sort(key=lambda e: str(e.get("ts") or ""))
+        metrics = compute_metrics(all_events, current_git=git_fp)
+        metrics["scope"] = "all"
+        metrics["run_count"] = len(runs)
+        metrics["runs"] = [item.work_id for item in runs]
+        return metrics
+
+    target_id = args.run_id if args.run_id is not None else args.run
+    if target_id is None:
+        target_id = store.get_active_run_id()
+    if target_id is None:
+        events = read_events(store.events_path(None))
+        metrics = compute_metrics(events, current_git=git_fp)
+        metrics["scope"] = "project"
+        return metrics
+
+    state = store.load_state(target_id)
+    events = read_events(store.events_path(state.work_id))
+    metrics = compute_metrics(events, run_id=state.work_id, state=state, current_git=git_fp)
+    metrics["scope"] = "run"
+    return metrics
+
+
+def _record_audit_event(
+    *,
+    store: FileStateStore | None,
+    cfg: Any | None,
+    cmd_label: str,
+    args: argparse.Namespace,
+    run_id: str | None,
+    exit_code: int,
+    duration_ms: float,
+    data: Mapping[str, Any],
+    error_payload: Mapping[str, Any] | None,
+) -> None:
+    if store is None or cfg is None:
+        return
+    if cmd_label in {"schema", "metrics", "init"}:
+        return
+    if bool(getattr(args, "dry_run", False)):
+        return
+    if not store.root_dir.is_dir():
+        return
+
+    resolved_run_id = run_id
+    if not resolved_run_id:
+        cand = data.get("run_id") if isinstance(data, Mapping) else None
+        if isinstance(cand, str) and cand.strip():
+            resolved_run_id = cand.strip()
+    if not resolved_run_id:
+        resolved_run_id = getattr(args, "run", None) or store.get_active_run_id()
+
+    git_fp = _probe_cfg_git(cfg)
+    summary = ""
+    if error_payload and error_payload.get("message"):
+        summary = str(error_payload["message"])[:200]
+    elif isinstance(data, Mapping):
+        if isinstance(data.get("summary"), str):
+            summary = data["summary"][:200]
+        elif isinstance(data.get("result"), Mapping) and isinstance(data["result"].get("summary"), str):
+            summary = data["result"]["summary"][:200]
+        elif isinstance(data.get("results"), list) and data["results"]:
+            summaries = [
+                str(r.get("summary") or "")
+                for r in data["results"]
+                if isinstance(r, Mapping) and r.get("summary")
+            ]
+            summary = "; ".join(summaries)[:200]
+
+    stage_name = ""
+    status_after = ""
+    stale_count = 0
+    if isinstance(data, Mapping):
+        if isinstance(data.get("stage"), str):
+            stage_name = data["stage"]
+        if isinstance(data.get("status"), str):
+            status_after = data["status"]
+        if isinstance(data.get("stale_stages"), list):
+            stale_count = len(data["stale_stages"])
+
+    event: dict[str, Any] = {
+        "command": cmd_label,
+        "run_id": resolved_run_id or "",
+        "actor": _resolve_actor(args),
+        "exit_code": int(exit_code),
+        "ok": int(exit_code) == int(ExitCode.SUCCESS),
+        "duration_ms": round(duration_ms, 1),
+        "dry_run": False,
+        "forced": bool(getattr(args, "force", False)),
+        "error_kind": str(error_payload.get("kind") or "") if error_payload else "",
+        "summary": summary,
+        "stage": stage_name,
+        "status_after": status_after,
+        "stale_count": stale_count,
+        "git_head": git_fp.head,
+        "git_dirty": git_fp.dirty,
+    }
+
+    target_path = (
+        store.events_path(resolved_run_id)
+        if resolved_run_id and store.run_dir(resolved_run_id).is_dir()
+        else store.events_path(None)
+    )
+    try:
+        append_event(target_path, event)
+    except OSError:
+        pass
 
 
 def _handle_stage(
@@ -1071,12 +1264,16 @@ def _dispatch(
     registry: AdapterRegistry | None,
 ) -> int:
     cmd_label = _command_label(args)
+    started_at = time.perf_counter()
     if args.project_root is not None:
         project_root = Path(args.project_root).resolve()
     elif args.config is not None and cmd_label != "init":
         project_root = Path(args.config).resolve().parent
     else:
         project_root = Path.cwd()
+
+    cfg: Any | None = None
+    store: FileStateStore | None = None
 
     try:
         if cmd_label == "schema":
@@ -1095,29 +1292,83 @@ def _dispatch(
         store = FileStateStore(state_root)
         active_registry = registry if registry is not None else create_default_registry()
 
+        if cmd_label == "metrics":
+            data = _handle_metrics(args, cfg, store)
+            presenter.render_result(cmd_label, True, int(ExitCode.SUCCESS), data)
+            return int(ExitCode.SUCCESS)
+
         if cmd_label.startswith("run "):
             workflow = WorkflowService(cfg, store, presenter=presenter)
             data = _handle_run(args, workflow, store)
+            _record_audit_event(
+                store=store,
+                cfg=cfg,
+                cmd_label=cmd_label,
+                args=args,
+                run_id=str(data.get("run_id") or "") or None,
+                exit_code=int(ExitCode.SUCCESS),
+                duration_ms=(time.perf_counter() - started_at) * 1000.0,
+                data=data,
+                error_payload=None,
+            )
             presenter.render_result(cmd_label, True, int(ExitCode.SUCCESS), data)
             return int(ExitCode.SUCCESS)
 
         if cmd_label.startswith("stage "):
             workflow = WorkflowService(cfg, store, presenter=presenter)
             data = _handle_stage(args, workflow)
+            _record_audit_event(
+                store=store,
+                cfg=cfg,
+                cmd_label=cmd_label,
+                args=args,
+                run_id=str(data.get("run_id") or "") or None,
+                exit_code=int(ExitCode.SUCCESS),
+                duration_ms=(time.perf_counter() - started_at) * 1000.0,
+                data=data,
+                error_payload=None,
+            )
             presenter.render_result(cmd_label, True, int(ExitCode.SUCCESS), data)
             return int(ExitCode.SUCCESS)
 
         if cmd_label == "report generate":
             report_svc = ReportService(cfg, store, active_registry, presenter=presenter)
+            target_run_id = args.run or store.get_active_run_id()
+            report_metrics: dict[str, Any] | None = None
+            if target_run_id and store.run_dir(target_run_id).is_dir():
+                try:
+                    pre_state = store.load_state(target_run_id)
+                    ev_list = read_events(store.events_path(target_run_id))
+                    git_fp = _probe_cfg_git(cfg)
+                    report_metrics = compute_metrics(
+                        ev_list,
+                        run_id=target_run_id,
+                        state=pre_state,
+                        current_git=git_fp,
+                    )
+                except DevflowError:
+                    report_metrics = None
             report = report_svc.generate(
                 run_id=args.run,
                 output_dir=args.output,
                 fmt=args.format,
                 force=args.force,
                 reason=args.reason,
-                actor=args.by,
+                actor=args.by or _resolve_actor(args),
+                metrics=report_metrics,
             )
             data = {"schema_version": _SCHEMA_VERSION, **report.to_dict()}
+            _record_audit_event(
+                store=store,
+                cfg=cfg,
+                cmd_label=cmd_label,
+                args=args,
+                run_id=report.work_id,
+                exit_code=int(ExitCode.SUCCESS),
+                duration_ms=(time.perf_counter() - started_at) * 1000.0,
+                data=data,
+                error_payload=None,
+            )
             presenter.render_result(cmd_label, True, int(ExitCode.SUCCESS), data)
             return int(ExitCode.SUCCESS)
 
@@ -1144,6 +1395,17 @@ def _dispatch(
         exit_code, data, err_payload = _handle_execution(
             args, cmd_label, execution, active_runner
         )
+        _record_audit_event(
+            store=store,
+            cfg=cfg,
+            cmd_label=cmd_label,
+            args=args,
+            run_id=str(data.get("run_id") or "") or None,
+            exit_code=exit_code,
+            duration_ms=(time.perf_counter() - started_at) * 1000.0,
+            data=data,
+            error_payload=err_payload,
+        )
         presenter.render_result(
             cmd_label,
             exit_code == int(ExitCode.SUCCESS),
@@ -1155,25 +1417,49 @@ def _dispatch(
 
     except DevflowError as exc:
         exit_code = _exit_code_for_error(exc)
+        err_payload = _build_error_payload(exc)
+        _record_audit_event(
+            store=store,
+            cfg=cfg,
+            cmd_label=cmd_label,
+            args=args,
+            run_id=getattr(args, "run", None),
+            exit_code=exit_code,
+            duration_ms=(time.perf_counter() - started_at) * 1000.0,
+            data={},
+            error_payload=err_payload,
+        )
         presenter.render_result(
             cmd_label,
             False,
             exit_code,
             {},
-            error=_build_error_payload(exc),
+            error=err_payload,
         )
         return exit_code
     except Exception as exc:
         exit_code = int(ExitCode.EXECUTION_ERROR)
+        err_payload = {
+            "kind": "runtime",
+            "message": str(exc) or type(exc).__name__,
+        }
+        _record_audit_event(
+            store=store,
+            cfg=cfg,
+            cmd_label=cmd_label,
+            args=args,
+            run_id=getattr(args, "run", None),
+            exit_code=exit_code,
+            duration_ms=(time.perf_counter() - started_at) * 1000.0,
+            data={},
+            error_payload=err_payload,
+        )
         presenter.render_result(
             cmd_label,
             False,
             exit_code,
             {},
-            error={
-                "kind": "runtime",
-                "message": str(exc) or type(exc).__name__,
-            },
+            error=err_payload,
         )
         return exit_code
 

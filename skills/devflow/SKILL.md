@@ -10,7 +10,7 @@ Use `devflow` as a deterministic, composable CLI toolkit across the five SDLC st
 ## Core Rules
 
 1. **Discover capabilities first:** Run `devflow schema --json` once in a workspace to inspect `schema_version`, `stages`, `stage_statuses`, `presets`, `exit_codes`, `global_flags`, and `commands`.
-2. **Always use `--json`:** Pass `--json` on every `devflow` invocation when parsing results programmatically. `--json` writes exactly one valid JSON document (`schema_version: 1`) to `stdout` with zero ANSI escape sequences. Optional `--verbose` diagnostics go to `stderr`.
+2. **Always use `--json` (and set `DEVFLOW_ACTOR=agent`):** Pass `--json` on every `devflow` invocation when parsing results programmatically. `--json` writes exactly one valid JSON document (`schema_version: 1`) to `stdout` with zero ANSI escape sequences. Optional `--verbose` diagnostics go to `stderr`. Set `DEVFLOW_ACTOR=agent` (or pass `--actor agent`) so `events.jsonl` distinguishes agent vs human invocations.
 3. **Preview before mutating:** Use `--dry-run` (`-n`) with `--json` to inspect `data.dry_run_commands` before executing builds, firmware upgrades, or multi-suite runs when environment state is uncertain.
 4. **Invoke execution tools independently:** Commands `status`, `git`, `build`, `deploy` (`upgrade`), `verify`, and `pipeline` never block on upstream `analyze` or `plan` approvals. When a work-item run is active (or `--run <id>` is set), `status`, `build`, `deploy`, and `verify` automatically record evidence into `.devflow/runs/<run_id>/evidence/` and update `develop` or `test`.
 5. **Pause for human approval on exit code `3`:** Never pass `--force` to `stage submit` or `report generate` unless a human operator explicitly directs you to override the gate and provides the audit `--reason`.
@@ -72,9 +72,10 @@ Run directories live under `.devflow/runs/<run_id>/` with `state.json`, `01_requ
    ```bash
    devflow stage approve analyze --by "<reviewer>" --note "Approved" --json
    ```
-3. Repeat for `plan` (`02_plan.md`), run `build` (`develop`) and `deploy`/`verify` (`test`), then generate the acceptance report:
+3. Repeat for `plan` (`02_plan.md`), run `build` (`develop`) and `deploy`/`verify` (`test`), then generate the acceptance report and inspect metrics/drift:
    ```bash
    devflow report generate [--format both|md|json] [--output <dir>] --json
+   devflow metrics [run_id] [--all] --json
    ```
 
 Note: Running `stage reject <stage> --reason "<why>"` or executing a newer `build` / `deploy` after `test` or `report` passed automatically marks downstream completed stages as `stale`. Re-run `verify` before generating a passing report.

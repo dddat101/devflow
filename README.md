@@ -9,6 +9,7 @@ Standalone, deterministic, vendor-neutral 5-stage development workflow toolkit f
 - **5-stage SDLC tracking:** Manages `analyze -> plan -> develop -> test -> report` with per-work-item run directories, stage documents, evidence JSONs, and Markdown/JSON acceptance reports.
 - **Independent, non-blocking execution:** Run `status`, `git`, `build`, `deploy`, `verify`, or `pipeline` at any time without blocking on upstream approvals; active runs capture evidence automatically.
 - **Formal checkpoints & `STALE` invalidation:** Enforce human approvals on configured stages (`require_approval: ["analyze", "plan"]`), reject back to `in_progress`, and automatically mark downstream stages `stale` when requirements change or a newer build/deploy lands.
+- **Audit event log & drift metrics:** Append-only `events.jsonl` captures every non-dry-run CLI invocation (with `--actor` / `DEVFLOW_ACTOR`, `duration_ms`, `exit_code`, and `git` HEAD/dirty fingerprint), surfaced in `devflow metrics` and `05_acceptance_report.md` / `.json`.
 - **Composable multi-repo workflows:** Combine local or remote SSH builds, `netlab` DUT upgrades and network-lab scenarios, and external `pytest` API test suites under one project config.
 - **Human-first & AI-ready:** Stdlib-only conditional-ANSI terminal output for humans; single-object JSON output, semantic exit codes (`0..4`), and `devflow schema --json` for AI agents.
 - **Minimal dependencies:** Python `>= 3.10` and `pyyaml>=6.0` only.
@@ -42,6 +43,7 @@ devflow stage approve plan --by lead
 
 devflow pipeline
 devflow report generate
+devflow metrics
 ```
 
 ## Five-Stage Lifecycle

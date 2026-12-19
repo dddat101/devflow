@@ -131,6 +131,12 @@ class FileStateStore:
         """Return the evidence directory path for ``run_id``."""
         return self.run_dir(run_id) / "evidence"
 
+    def events_path(self, run_id: str | None = None) -> Path:
+        """Return the append-only ``events.jsonl`` path for ``run_id`` or project root."""
+        if run_id:
+            return self.run_dir(run_id) / "events.jsonl"
+        return self.root_dir / "events.jsonl"
+
     def create_run(
         self,
         title: str,

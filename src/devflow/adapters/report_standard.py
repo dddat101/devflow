@@ -115,6 +115,7 @@ class StandardReportRenderer:
         report: AcceptanceReport,
         *,
         evidence_summary: Mapping[str, Any] | None = None,
+        metrics: Mapping[str, Any] | None = None,
     ) -> str:
         """Render ``AcceptanceReport`` as schema-versioned deterministic JSON."""
         payload: dict[str, Any] = {
@@ -123,6 +124,8 @@ class StandardReportRenderer:
         }
         if evidence_summary is not None:
             payload["evidence"] = dict(evidence_summary)
+        if metrics is not None:
+            payload["metrics"] = dict(metrics)
         return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
     def render_markdown(
@@ -130,6 +133,7 @@ class StandardReportRenderer:
         report: AcceptanceReport,
         *,
         evidence_summary: Mapping[str, Any] | None = None,
+        metrics: Mapping[str, Any] | None = None,
     ) -> str:
         """Render ``AcceptanceReport`` as clean ASCII Markdown."""
         lines: list[str] = []
@@ -243,6 +247,49 @@ class StandardReportRenderer:
         else:
             lines.append("- No verification suites recorded.")
         lines.append("")
+
+        if metrics is not None:
+            lines.append("## Workflow Metrics & Drift")
+            lines.append("")
+            drift = metrics.get("drift") if isinstance(metrics.get("drift"), Mapping) else {}
+            if drift.get("drifted"):
+                reasons = "; ".join(str(r) for r in drift.get("reasons", [])) or "code changed"
+                lines.append(f"- **WARNING (DRIFT):** {_md_cell(reasons)}")
+            elif drift.get("current_git_head"):
+                lines.append(
+                    f"- Git HEAD: `{_md_cell(drift.get('current_git_head'))}` "
+                    f"(dirty=`{str(bool(drift.get('current_git_dirty'))).lower()}`)"
+                )
+            lines.append(
+                f"- Recorded Events: `{metrics.get('total_events', 0)}` "
+                f"(span: `{metrics.get('span_seconds', 0.0)}s`, "
+                f"gate blocks: `{metrics.get('gate_blocks', 0)}`, "
+                f"rejections: `{metrics.get('rejections', 0)}`, "
+                f"overrides: `{metrics.get('overrides', 0)}`)"
+            )
+            build_m = metrics.get("build") if isinstance(metrics.get("build"), Mapping) else {}
+            verify_m = metrics.get("verify") if isinstance(metrics.get("verify"), Mapping) else {}
+            if build_m.get("runs"):
+                lines.append(
+                    f"- Build Stats: runs=`{build_m.get('runs')}`, "
+                    f"passed=`{build_m.get('passed')}`, "
+                    f"failed=`{build_m.get('failed')}`, "
+                    f"first_pass=`{str(build_m.get('first_pass')).lower()}`, "
+                    f"retries=`{build_m.get('retries')}`"
+                )
+            if verify_m.get("runs"):
+                lines.append(
+                    f"- Verify Stats: runs=`{verify_m.get('runs')}`, "
+                    f"passed=`{verify_m.get('passed')}`, "
+                    f"failed=`{verify_m.get('failed')}`, "
+                    f"first_pass=`{str(verify_m.get('first_pass')).lower()}`, "
+                    f"retries=`{verify_m.get('retries')}`"
+                )
+            dup = metrics.get("duplicate_approvals")
+            if isinstance(dup, Mapping) and dup:
+                dup_str = ", ".join(f"{k}={v}" for k, v in sorted(dup.items()))
+                lines.append(f"- Duplicate Approvals: `{_md_cell(dup_str)}`")
+            lines.append("")
 
         lines.append("## Overall Verdict")
         lines.append("")
