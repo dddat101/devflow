@@ -19,9 +19,11 @@ Use `devflow` as a deterministic, composable CLI toolkit across the five SDLC st
 
 ```bash
 devflow schema --json
-devflow init --preset <generic|python|firmware-netlab|firmware-suite> --json
+devflow init --preset <generic|python|firmware-netlab|firmware-suite> [--no-agents] --json
 devflow run create "<title>" [--id <run_id>] --json
 ```
+
+`devflow init` generates both `devflow.yaml` and an `AGENTS.md` template (unless `--no-agents` is passed or `AGENTS.md` already exists) defining the `devflow` + `superpowers` 5-stage pairing, single-source-of-truth rules, and `DEVFLOW_ACTOR=agent` convention. Follow `AGENTS.md` when present in a workspace.
 
 If `devflow.yaml` already exists, inspect current workspace and active run state instead of re-initializing:
 

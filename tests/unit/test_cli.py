@@ -173,7 +173,7 @@ def test_cli_init_generates_valid_devflow_yaml_for_each_preset(
     assert force_payload["data"]["overwritten"] is True
     assert load_devflow_config(tmp_path / "generic", env={}).verify.adapter == "pytest"
 
-    # --dry-run on init does not write devflow.yaml.
+    # --dry-run on init does not write devflow.yaml or AGENTS.md.
     dry_dir = tmp_path / "dry-init"
     dry_dir.mkdir()
     rc_dry_init = main(["--project-root", str(dry_dir), "init", "--preset", "generic", "--dry-run", "--json"])
@@ -182,6 +182,54 @@ def test_cli_init_generates_valid_devflow_yaml_for_each_preset(
     dry_payload = _parse_single_json_stdout(dry_cap.out)
     assert dry_payload["data"]["dry_run"] is True
     assert not (dry_dir / "devflow.yaml").exists()
+    assert not (dry_dir / "AGENTS.md").exists()
+
+
+def test_cli_init_scaffolds_agents_md_and_respects_existing_and_no_agents(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Default init creates AGENTS.md with devflow + superpowers pairing rules.
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    assert main(["--project-root", str(fresh), "init", "--preset", "python", "--json"]) == 0
+    p_fresh = _parse_single_json_stdout(capsys.readouterr().out)
+    assert p_fresh["data"]["agents_md_created"] is True
+    assert p_fresh["data"]["agents_md_skipped"] is False
+    agents_file = fresh / "AGENTS.md"
+    assert agents_file.is_file()
+    agents_text = agents_file.read_text(encoding="utf-8")
+    assert agents_text.isascii()
+    assert "superpowers" in agents_text
+    assert "brainstorming" in agents_text
+    assert "DEVFLOW_ACTOR=agent" in agents_text
+    assert "devflow metrics" in agents_text
+
+    # Existing AGENTS.md is preserved on initial devflow.yaml creation without --force.
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    custom_agents = "# Custom Agent Rules\n"
+    (existing / "AGENTS.md").write_text(custom_agents, encoding="utf-8")
+    assert main(["--project-root", str(existing), "init", "--preset", "generic", "--json"]) == 0
+    p_existing = _parse_single_json_stdout(capsys.readouterr().out)
+    assert p_existing["data"]["agents_md_created"] is False
+    assert p_existing["data"]["agents_md_skipped"] is True
+    assert (existing / "AGENTS.md").read_text(encoding="utf-8") == custom_agents
+
+    # --force overwrites existing AGENTS.md as well.
+    assert main(["--project-root", str(existing), "init", "--preset", "generic", "--force", "--json"]) == 0
+    p_force = _parse_single_json_stdout(capsys.readouterr().out)
+    assert p_force["data"]["agents_md_overwritten"] is True
+    assert "superpowers" in (existing / "AGENTS.md").read_text(encoding="utf-8")
+
+    # --no-agents skips creating AGENTS.md altogether.
+    no_agents = tmp_path / "no-agents"
+    no_agents.mkdir()
+    assert main(["--project-root", str(no_agents), "init", "--preset", "generic", "--no-agents", "--json"]) == 0
+    p_no = _parse_single_json_stdout(capsys.readouterr().out)
+    assert p_no["data"]["agents_md_path"] is None
+    assert p_no["data"]["agents_md_skipped"] is True
+    assert not (no_agents / "AGENTS.md").exists()
 
 
 def test_cli_schema_emits_valid_json_catalog(

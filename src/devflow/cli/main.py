@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
+from importlib import resources
 import os
 from pathlib import Path
 import sys
@@ -270,8 +271,8 @@ def _build_schema_catalog() -> dict[str, Any]:
         ],
         "commands": {
             "init": {
-                "summary": "Generate a starter devflow.yaml configuration from a preset.",
-                "options": ["--preset", "--force"],
+                "summary": "Generate a starter devflow.yaml configuration and AGENTS.md template from a preset.",
+                "options": ["--preset", "--force", "--no-agents"],
             },
             "run": {
                 "summary": "Manage work-item runs and active run pointer.",
@@ -500,7 +501,14 @@ def _build_parser() -> _DevflowArgumentParser:
         "--force",
         action="store_true",
         default=False,
-        help="Overwrite existing devflow.yaml if present.",
+        help="Overwrite existing devflow.yaml (and AGENTS.md if present).",
+    )
+    p_init.add_argument(
+        "--no-agents",
+        dest="no_agents",
+        action="store_true",
+        default=False,
+        help="Skip generating the AGENTS.md workflow template.",
     )
 
     p_run = sub.add_parser(
@@ -843,6 +851,10 @@ def _exit_code_for_error(exc: DevflowError) -> int:
     return code if code > 0 else int(ExitCode.EXECUTION_ERROR)
 
 
+def _load_agents_template() -> str:
+    return resources.files("devflow").joinpath("templates", "AGENTS.md").read_text(encoding="utf-8")
+
+
 def _handle_init(
     args: argparse.Namespace,
     project_root: Path,
@@ -860,12 +872,32 @@ def _handle_init(
         f"# devflow configuration (preset: {args.preset})\n"
         + yaml.safe_dump(payload, sort_keys=False, default_flow_style=False)
     )
+
+    agents_path = project_root / "AGENTS.md"
+    skip_agents = bool(getattr(args, "no_agents", False))
+    agents_existed = agents_path.exists()
+    agents_created = False
+    agents_overwritten = False
+    agents_skipped = skip_agents or (agents_existed and not args.force)
+
     if args.dry_run:
         presenter.step(f"Dry-run init preset '{args.preset}' at '{target_path}'")
+        if not agents_skipped:
+            presenter.step(f"Dry-run write AGENTS.md template at '{agents_path}'")
     else:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         target_path.write_text(yaml_body, encoding="utf-8")
         presenter.info(f"Wrote '{target_path}' using preset '{args.preset}'")
+
+        if not agents_skipped:
+            agents_path.write_text(_load_agents_template(), encoding="utf-8")
+            agents_created = not agents_existed
+            agents_overwritten = agents_existed
+            presenter.info(f"Wrote '{agents_path}'")
+        elif agents_existed and not skip_agents:
+            presenter.warn(
+                f"Preserved existing '{agents_path}'. Pass --force to overwrite it."
+            )
 
     return (
         int(ExitCode.SUCCESS),
@@ -873,6 +905,10 @@ def _handle_init(
             "preset": args.preset,
             "config_path": str(target_path),
             "overwritten": existed,
+            "agents_md_path": None if skip_agents else str(agents_path),
+            "agents_md_created": agents_created,
+            "agents_md_overwritten": agents_overwritten,
+            "agents_md_skipped": agents_skipped,
             "dry_run": bool(args.dry_run),
         },
     )
