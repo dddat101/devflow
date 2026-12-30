@@ -105,6 +105,7 @@ Store machine-specific SSH hosts, users, keys, and local paths in gitignored `de
 
 ## Documentation
 
+- [Comprehensive Overview (English)](docs/overview.md) | [Vietnamese](docs/overview.vi.md) - End-to-end narrative covering SDLC fundamentals, developer pain points in the AI era, how `devflow` solves them, combining `devflow` with `superpowers`, walkthroughs, and metrics.
 - [Setup & Usage Guide](docs/setup-and-usage.md) - Step-by-step installation, `sudo`/`SSH` setup, 3-repo firmware + `netlab` + API configuration, manual workflows, and troubleshooting.
 - [Architecture](docs/architecture.md) - Hexagonal layers, 5-stage state machine, `STALE` invalidation, `netlab` JSON contract, and entry-point plugins.
 - [Configuration](docs/configuration.md) - 5-layer precedence, `devflow.local.yaml`, `DEVFLOW_*` environment overrides, and built-in adapter options.
